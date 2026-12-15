@@ -30,23 +30,24 @@ Production-grade exploratory data analysis, statistical hypothesis validation, n
 
 ## Model Benchmark Summary (Held-Out Stratified Test Set, `n = 17,182`)
 
-| Model | Accuracy | Balanced Acc | Macro-F1 | Weighted-F1 | Quadratic Kappa | Dissat ROC-AUC (`<=3`) | Dissat PR-AUC |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Naive Majority Baseline | 0.6940 | 0.2000 | 0.1639 | 0.5686 | 0.0000 | 0.5000 | 0.1754 |
-| Logistic Regression (Default) | 0.7272 | 0.2671 | 0.2602 | 0.6422 | 0.3796 | 0.8049 | 0.5559 |
-| Logistic Regression (Balanced Weights) | 0.4195 | 0.3241 | 0.2751 | 0.4983 | 0.3675 | 0.8033 | 0.5571 |
-| Random Forest (Balanced Subsample) | 0.5178 | 0.3269 | **0.2968** | 0.5622 | 0.3898 | 0.7988 | 0.5387 |
-| LightGBM (Unweighted Baseline) | **0.7292** | 0.2738 | 0.2676 | 0.6473 | 0.4080 | 0.8098 | **0.5736** |
-| LightGBM (CV Tuned + Sqrt-Balanced) | 0.7115 | 0.2882 | 0.2790 | **0.6482** | 0.4278 | 0.8015 | 0.5627 |
-| **XGBoost (Tuned + Sqrt-Balanced) — Champion** | 0.7180 | 0.2898 | 0.2711 | 0.6468 | **0.4380** | **0.8105** | **0.5736** |
-| LightGBM (Pre-Survey Operational-Only Ablation) | 0.6745 | 0.2505 | 0.2340 | 0.6068 | 0.2479 | 0.7270 | 0.3760 |
-| LightGBM (Temporal Holdout: Aug 25–31) | 0.7142 | 0.2813 | 0.2825 | 0.6571 | 0.4079 | 0.7837 | 0.5167 |
+| Model | Accuracy | Balanced Acc | Macro-F1 | Weighted-F1 | Quadratic Kappa | LogLoss | Dissat Brier | Dissat ROC-AUC (`<=3`) | Dissat PR-AUC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Naive Majority Baseline | 0.6940 | 0.2000 | 0.1639 | 0.5686 | 0.0000 | 10.5695 | 0.1754 | 0.5000 | 0.1754 |
+| Logistic Regression (Default) | **0.7291** | 0.2702 | 0.2636 | 0.6450 | 0.3932 | 0.8298 | 0.1079 | 0.8087 | 0.5681 |
+| Logistic Regression (Balanced Weights) | 0.4221 | **0.3268** | 0.2765 | 0.5009 | 0.3693 | 1.3851 | 0.2336 | 0.8031 | 0.5564 |
+| Random Forest (Balanced Subsample) | 0.5086 | 0.3252 | **0.2948** | 0.5553 | 0.3945 | 1.3393 | 0.2308 | 0.7988 | 0.5373 |
+| LightGBM (Unweighted Baseline) | 0.7281 | 0.2726 | 0.2660 | 0.6463 | 0.4038 | 0.8384 | **0.1072** | 0.8090 | 0.5735 |
+| LightGBM (CV Tuned + Sqrt-Balanced) | 0.7089 | 0.2882 | 0.2769 | 0.6461 | 0.4269 | 0.9147 | 0.1205 | 0.8053 | 0.5668 |
+| XGBoost (Tuned + Sqrt-Balanced) | 0.7168 | 0.2887 | 0.2703 | 0.6458 | **0.4315** | 0.9273 | 0.1256 | 0.8107 | 0.5733 |
+| **XGBoost (Tuned + Matrix Calibrated) — Champion** | 0.7227 | 0.2842 | 0.2685 | **0.6465** | 0.4253 | **0.8242** | **0.1072** | **0.8117** | **0.5746** |
+| LightGBM (Pre-Survey Operational-Only Ablation) | 0.6745 | 0.2505 | 0.2340 | 0.6068 | 0.2479 | 0.9889 | 0.1452 | 0.7270 | 0.3760 |
+| LightGBM (Temporal Holdout: Aug 25–31) | 0.7144 | 0.2850 | 0.2856 | 0.6581 | 0.4115 | 0.9057 | 0.1101 | 0.7858 | 0.5167 |
 
-**Champion 95% Bootstrap CIs**: Accuracy `[0.7108, 0.7249]`, QWK `[0.4193, 0.4557]`, Dissatisfaction ROC-AUC `[0.8018, 0.8192]`.
+**Champion 95% Bootstrap CIs**: Accuracy `[0.7162, 0.7299]`, QWK `[0.4053, 0.4430]`, Dissatisfaction ROC-AUC `[0.8033, 0.8200]`.
 
-> **Note**: `Flipkart_CSAT_ML_Capstone.ipynb` is fully self-contained (for standalone Colab execution) and records closely aligned executed metrics (`0.7161` Accuracy, `0.4271` QWK, `0.8091` Dissat ROC-AUC, `0.5709` PR-AUC).
+> **Note**: `XGBoost (Tuned + Matrix Calibrated)` applies 3-fold out-of-fold multinomial logistic calibration on log-probabilities plus OOF-tuned ordinal prior scaling ($\alpha = 0.35$) to cut calibration `LogLoss` from `0.9273` to **`0.8242`** and `Brier` from `0.1256` to **`0.1072`** without sacrificing ROC-AUC (**`0.8117`**). `Flipkart_CSAT_ML_Capstone.ipynb` remains a self-contained Colab reference (`0.7161` Accuracy, `0.4271` QWK, `0.8091` ROC-AUC).
 
-**Top 5 Native TreeSHAP Global Drivers**: `lex_polarity_score` (`0.1206`), `response_time_minutes` (`0.1043`), `Sub-category_te_mean` (`0.0652`), `Sub-category_te_sat` (`0.0620`), `Agent_name_te_mean` (`0.0548`).
+**Top 5 Native TreeSHAP Global Drivers**: `lex_polarity_score` (`0.1261`), `response_time_minutes` (`0.1128`), `Sub-category_te_sat` (`0.0671`), `Sub-category_te_mean` (`0.0656`), `Agent_name_te_mean` (`0.0580`).
 
 ---
 
@@ -71,7 +72,8 @@ flipkart/
 │   ├── modeling.py                   # Training, CV tuning, imbalance & operational ablations
 │   └── predict.py                    # Production CLI & CSATPredictor inference API
 ├── tests/
-│   └── test_pipeline.py              # Unit & integration tests (cleaning, NLP, unseen data, joblib inference)
+│   ├── test_pipeline.py              # Unit & integration tests (cleaning, NLP, TreeSHAP, calibration, joblib inference)
+│   └── test_streamlit_app.py         # End-to-end headless Streamlit AppTest UI & state regression suite
 ├── models/
 │   ├── flipkart_csat_pipeline.joblib # Serialized production pipeline
 │   └── model_metadata.json           # Experiment metadata & test metrics

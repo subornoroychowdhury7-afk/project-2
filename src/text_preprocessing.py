@@ -253,6 +253,40 @@ def tokenize_text(text: str) -> List[str]:
     return re.findall(r"[a-z]+", text)
 
 
+_PROTECTED_LY_WORDS = frozenset(
+    {
+        "reply",
+        "supply",
+        "apply",
+        "comply",
+        "imply",
+        "multiply",
+        "rely",
+        "family",
+        "daily",
+        "early",
+        "july",
+        "holy",
+        "ugly",
+        "ally",
+        "belly",
+        "bully",
+        "folly",
+        "fully",
+        "rally",
+        "silly",
+        "tally",
+        "costly",
+        "friendly",
+        "timely",
+        "likely",
+        "unlikely",
+    }
+)
+_PROTECTED_ED_WORDS = frozenset({"embed", "shred", "naked", "wicked", "sacred", "hundred"})
+_DOUBLE_CONSONANTS_TO_UNWRAP = frozenset({"b", "g", "m", "n", "p", "r", "t"})
+
+
 def normalize_token(token: str) -> str:
     """Step 8: Deterministic morphological lemmatization / suffix normalization."""
     if token in IRREGULAR_LEMMAS:
@@ -261,17 +295,28 @@ def normalize_token(token: str) -> str:
         return token[:-3] + "y"
     if len(token) > 5 and token.endswith("ing"):
         base = token[:-3]
-        if len(base) >= 3 and base[-1] == base[-2]:
+        if base in {"cancell", "travell", "modell", "labell"}:
+            return base[:-1]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] in _DOUBLE_CONSONANTS_TO_UNWRAP:
             base = base[:-1]
         return base
-    if len(token) > 4 and token.endswith("ed"):
+    if (
+        len(token) > 4
+        and token.endswith("ed")
+        and token not in _PROTECTED_ED_WORDS
+        and not token.endswith("eed")
+    ):
         base = token[:-2]
-        if len(base) >= 3 and base[-1] == base[-2]:
+        if base in {"cancell", "travell", "modell", "labell"}:
+            return base[:-1]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] in _DOUBLE_CONSONANTS_TO_UNWRAP:
             base = base[:-1]
         return base
-    if len(token) > 4 and token.endswith("ly"):
+    if len(token) > 5 and token.endswith("ily") and token not in _PROTECTED_LY_WORDS:
+        return token[:-3] + "y"
+    if len(token) > 5 and token.endswith("ly") and token not in _PROTECTED_LY_WORDS:
         return token[:-2]
-    if len(token) > 4 and token.endswith("s") and not token.endswith("ss"):
+    if len(token) > 4 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
         return token[:-1]
     return token
 
@@ -303,7 +348,7 @@ def extract_text_meta_features(remarks_series: pd.Series) -> pd.DataFrame:
     length, and negation-adjusted lexical polarity carry strong signal before punctuation
     stripping removes them.
     """
-    raw = remarks_series.fillna("").astype(str)
+    raw = remarks_series.astype("string").fillna("").astype(str)
     stripped = raw.str.strip()
 
     char_len = stripped.str.len().astype(np.int32)

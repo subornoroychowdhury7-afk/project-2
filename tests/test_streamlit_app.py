@@ -14,12 +14,30 @@ def test_streamlit_app_renders_all_tabs_without_errors() -> None:
     assert not at.exception, f"Streamlit app raised exceptions: {at.exception}"
     assert not at.error, f"Streamlit app rendered error elements: {at.error}"
     assert len(at.tabs) == 4
+    assert at.session_state["w_remarks"].startswith("Not resolved at all")
+    assert "1 / 5" in at.markdown[2].value or any("1 / 5" in m.value for m in at.markdown)
 
-    # Click "Load Happy Fast Outcall" preset button and verify clean rerun
+    # Click "Load Happy Fast Outcall" preset button and verify prediction updates to 5 / 5
     happy_btn = [b for b in at.button if "Happy Fast Outcall" in b.label][0]
     happy_btn.click().run()
     assert not at.exception
     assert not at.error
+    assert at.session_state["w_channel"] == "Outcall"
+    assert any("5 / 5" in m.value for m in at.markdown)
+
+    # Simulate user manually mutating remarks text area, then re-clicking Happy preset resets it
+    at.text_area[0].input("Terrible broken experience never resolved").run()
+    assert at.session_state["w_remarks"] == "Terrible broken experience never resolved"
+    happy_btn = [b for b in at.button if "Happy Fast Outcall" in b.label][0]
+    happy_btn.click().run()
+    assert at.session_state["w_remarks"] == "Very good and quick support, thank you!"
+    assert any("5 / 5" in m.value for m in at.markdown)
+
+    # Switch back to High-Risk Angry Email preset and verify prediction returns to 1 / 5
+    angry_btn = [b for b in at.button if "High-Risk Angry Email" in b.label][0]
+    angry_btn.click().run()
+    assert at.session_state["w_channel"] == "Email"
+    assert any("1 / 5" in m.value for m in at.markdown)
 
     # Toggle Dark mode button and verify clean rerun
     dark_btn = [b for b in at.button if "Dark" in b.label][0]

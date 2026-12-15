@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -10,6 +10,7 @@ from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
     balanced_accuracy_score,
+    brier_score_loss,
     classification_report,
     cohen_kappa_score,
     confusion_matrix,
@@ -68,6 +69,7 @@ def compute_multiclass_metrics(
         p_dissat = proba_safe[:, :3].sum(axis=1)
         metrics["dissat_roc_auc"] = float(roc_auc_score(y_true_dissat, p_dissat))
         metrics["dissat_pr_auc"] = float(average_precision_score(y_true_dissat, p_dissat))
+        metrics["dissat_brier_score"] = float(brier_score_loss(y_true_dissat, p_dissat))
 
     return metrics
 
@@ -171,10 +173,23 @@ def compute_native_treeshap_importance(
     model_name = type(model).__name__
 
     if "LGBM" in model_name:
-        # LightGBM pred_contrib handles scipy CSR directly
+        from scipy import sparse as sp
+
         contribs = model.predict(X_sample, pred_contrib=True)
         n_classes = 5
-        contribs_3d = np.asarray(contribs).reshape(X_sample.shape[0], n_classes, n_features + 1)
+        if isinstance(contribs, list):
+            per_class = [
+                c.toarray() if sp.issparse(c) else np.asarray(c) for c in contribs
+            ]
+            contribs_3d = np.stack(per_class, axis=1)
+        elif isinstance(contribs, np.ndarray) and contribs.dtype == object:
+            per_class = [
+                c.toarray() if sp.issparse(c) else np.asarray(c) for c in contribs.ravel()
+            ]
+            contribs_3d = np.stack(per_class, axis=1)
+        else:
+            arr = contribs.toarray() if sp.issparse(contribs) else np.asarray(contribs)
+            contribs_3d = arr.reshape(X_sample.shape[0], n_classes, n_features + 1)
         shap_vals = contribs_3d[:, :, :n_features]
     elif "XGB" in model_name:
         import xgboost as xgb

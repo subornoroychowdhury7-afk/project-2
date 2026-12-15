@@ -39,17 +39,21 @@ class OutOfFoldBayesianEncoder(BaseEstimator, TransformerMixin):
         smoothing: float = 25.0,
         n_splits: int = 5,
         random_state: int = RANDOM_STATE,
+        sat_threshold: float = 4.0,
     ) -> None:
         self.cols = cols
         self.smoothing = smoothing
         self.n_splits = n_splits
         self.random_state = random_state
+        self.sat_threshold = sat_threshold
 
     def fit(self, X: pd.DataFrame, y: Optional[pd.Series] = None) -> "OutOfFoldBayesianEncoder":
         if y is None:
             raise ValueError("Target y is required to fit OutOfFoldBayesianEncoder.")
         y_arr = np.asarray(y, dtype=np.float64)
-        sat_cutoff = 4.0 if float(np.max(y_arr)) >= 5.0 else 3.0
+        # Support 1-5 CSAT scale cleanly without failing when class 5 is absent in a fold/subset;
+        # only shift threshold to 3.0 if target is explicitly 0-indexed (contains 0).
+        sat_cutoff = float(self.sat_threshold - 1.0) if np.any(y_arr == 0) else float(self.sat_threshold)
         y_sat = (y_arr >= sat_cutoff).astype(np.float64)
         self.sat_cutoff_ = sat_cutoff
         self.global_mean_ = float(np.mean(y_arr))

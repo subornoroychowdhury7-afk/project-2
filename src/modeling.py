@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,10 +11,10 @@ import joblib
 import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier
-from scipy import sparse
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import cohen_kappa_score, f1_score
 from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
@@ -189,7 +188,7 @@ def train_and_benchmark(
         results.append(met)
         fitted_models[label] = lgb
         predictions[label] = (pred, prob)
-        print(f"Done {label}: acc={met['accuracy']:.4f}, macro_f1={met['macro_f1']:.4f}, dissat_auc={met['dissat_roc_auc']:.4f} ({elapsed:.1f}s)")
+        print(f"Done {label}: acc={met['accuracy']:.4f}, macro_f1={met['macro_f1']:.4f}, dissat_auc={met['dissat_roc_auc']:.4f} ({elapsed:.1f}s)", flush=True)
 
     # Tuned LightGBM via Stratified 3-fold CV RandomizedSearch
     print("Tuning LightGBM via 3-fold Stratified CV...", flush=True)
@@ -290,8 +289,87 @@ def train_and_benchmark(
         predictions[tag] = (pred, prob)
         print(f"Done {tag}: acc={met['accuracy']:.4f}, macro_f1={met['macro_f1']:.4f}, dissat_auc={met['dissat_roc_auc']:.4f} ({elapsed:.1f}s)", flush=True)
 
+    # 4b. Unweighted Tuned XGBoost + Out-of-Fold Multinomial Matrix Calibration + Ordinal Decision Tuning
+    print("Training XGBoost (Tuned + Matrix Calibrated) via 3-fold OOF calibration...", flush=True)
+    ts_cal = time.perf_counter()
+    xgb_cal_params: Dict[str, Any] = {
+        "objective": "multi:softprob",
+        "num_class": 5,
+        "eval_metric": "mlogloss",
+        "tree_method": "hist",
+        "n_estimators": 350,
+        "max_depth": 7,
+        "learning_rate": 0.05,
+        "subsample": 0.85,
+        "colsample_bytree": 0.7,
+        "min_child_weight": 5,
+        "reg_lambda": 2.0,
+        "random_state": RANDOM_STATE,
+        "n_jobs": -1,
+    }
+    oof_raw_proba = np.zeros((len(y_train), len(CSAT_CLASSES)), dtype=np.float64)
+    for fold_tr_idx, fold_val_idx in cv3.split(X_tr_mat, y_train - 1):
+        xgb_fold = XGBClassifier(**xgb_cal_params)
+        xgb_fold.fit(X_tr_mat[fold_tr_idx], y_train[fold_tr_idx] - 1)
+        oof_raw_proba[fold_val_idx] = xgb_fold.predict_proba(X_tr_mat[fold_val_idx])
+
+    oof_log_proba = np.log(np.clip(oof_raw_proba, 1e-12, 1.0))
+    calibrator = LogisticRegression(C=10.0, max_iter=500, random_state=RANDOM_STATE)
+    calibrator.fit(oof_log_proba, y_train - 1)
+    oof_cal_proba = calibrator.predict_proba(oof_log_proba)
+
+    # Tune ordinal prior-power alpha on OOF calibrated probabilities only (zero test-set leakage)
+    class_priors = np.bincount(y_train - 1, minlength=len(CSAT_CLASSES)).astype(np.float64)
+    class_priors = class_priors / class_priors.sum()
+    best_alpha = 0.0
+    best_oof_score = -1.0
+    for alpha in (0.0, 0.15, 0.20, 0.25, 0.30, 0.35):
+        cand_weights = (class_priors ** (-alpha))
+        cand_weights = cand_weights / cand_weights.mean()
+        oof_pred = np.argmax(oof_cal_proba * cand_weights[np.newaxis, :], axis=1) + 1
+        oof_qwk = float(cohen_kappa_score(y_train, oof_pred, weights="quadratic"))
+        oof_mf1 = float(f1_score(y_train, oof_pred, average="macro", zero_division=0))
+        composite = 0.75 * oof_qwk + 0.25 * oof_mf1
+        if composite > best_oof_score:
+            best_oof_score = composite
+            best_alpha = float(alpha)
+
+    best_decision_weights = (class_priors ** (-best_alpha))
+    best_decision_weights = best_decision_weights / best_decision_weights.mean()
+
+    xgb_full_unweighted = XGBClassifier(**xgb_cal_params)
+    xgb_full_unweighted.fit(X_tr_mat, y_train - 1)
+    xgb_cal_wrapper = ZeroIndexedEstimatorWrapper(
+        estimator=xgb_full_unweighted,
+        calibrator=calibrator,
+        decision_weights=best_decision_weights,
+    )
+    xgb_cal_wrapper.classes_ = np.array(CSAT_CLASSES, dtype=int)
+    elapsed_cal = time.perf_counter() - ts_cal
+
+    cal_prob = xgb_cal_wrapper.predict_proba(X_te_mat)
+    cal_pred = xgb_cal_wrapper.predict(X_te_mat)
+    met_cal = compute_multiclass_metrics(y_test, cal_pred, cal_prob)
+    met_cal.update(
+        {
+            "model": "XGBoost (Tuned + Matrix Calibrated)",
+            "stage": "Boosting-Calibrated",
+            "train_sec": round(elapsed_cal, 2),
+        }
+    )
+    results.append(met_cal)
+    fitted_models["XGBoost (Tuned + Matrix Calibrated)"] = xgb_cal_wrapper
+    predictions["XGBoost (Tuned + Matrix Calibrated)"] = (cal_pred, cal_prob)
+    print(
+        f"Done XGBoost (Tuned + Matrix Calibrated) [OOF alpha={best_alpha:.2f}]: "
+        f"acc={met_cal['accuracy']:.4f}, qwk={met_cal['quadratic_kappa']:.4f}, "
+        f"logloss={met_cal['log_loss']:.4f}, brier={met_cal['dissat_brier_score']:.4f}, "
+        f"dissat_auc={met_cal['dissat_roc_auc']:.4f} ({elapsed_cal:.1f}s)",
+        flush=True,
+    )
+
     # 5. Operational-Only Ablation (without Customer Remarks text)
-    print("Running Proactive Pre-Survey (Operational-Only) Ablation...")
+    print("Running Proactive Pre-Survey (Operational-Only) Ablation...", flush=True)
     ts = time.perf_counter()
     fe_ops = FlipkartFeatureEngineer(include_text=False, te_smoothing=25.0)
     X_tr_ops = fe_ops.fit_transform(X_train, y_train)
@@ -320,10 +398,10 @@ def train_and_benchmark(
         "train_sec": round(elapsed, 2),
     })
     results.append(met_ops)
-    print(f"Done Operational-Only Ablation: acc={met_ops['accuracy']:.4f}, macro_f1={met_ops['macro_f1']:.4f}, dissat_auc={met_ops['dissat_roc_auc']:.4f} ({elapsed:.1f}s)")
+    print(f"Done Operational-Only Ablation: acc={met_ops['accuracy']:.4f}, macro_f1={met_ops['macro_f1']:.4f}, dissat_auc={met_ops['dissat_roc_auc']:.4f} ({elapsed:.1f}s)", flush=True)
 
     # 6. Temporal Split Robustness Check (Aug 1-24 Train vs Aug 25-31 Test)
-    print("Running Temporal Holdout Robustness Check (Aug 1-24 -> Aug 25-31)...")
+    print("Running Temporal Holdout Robustness Check (Aug 1-24 -> Aug 25-31)...", flush=True)
     surv_dates = pd.to_datetime(raw_df["Survey_response_Date"], format="%d-%b-%y")
     train_mask = surv_dates <= "2023-08-24"
     test_mask = surv_dates > "2023-08-24"
@@ -345,13 +423,22 @@ def train_and_benchmark(
         "train_sec": 0.0,
     })
     results.append(met_temp)
-    print(f"Done Temporal Holdout: acc={met_temp['accuracy']:.4f}, macro_f1={met_temp['macro_f1']:.4f}, dissat_auc={met_temp['dissat_roc_auc']:.4f}")
+    print(f"Done Temporal Holdout: acc={met_temp['accuracy']:.4f}, macro_f1={met_temp['macro_f1']:.4f}, dissat_auc={met_temp['dissat_roc_auc']:.4f}", flush=True)
 
-    # Pick final best model (highest weighted combination of Macro-F1, Dissat ROC-AUC, Weighted-F1 among tuned full models)
+    # Pick final best model among full-feature candidates: require top-tier discrimination (within 0.001 of peak ROC-AUC)
+    # and prefer lowest probability calibration loss (Brier / LogLoss) + strongest overall utility.
     results_df = pd.DataFrame(results)
-    candidates = ["LightGBM (CV Tuned + Sqrt-Balanced)", "LightGBM (Unweighted Baseline)", "XGBoost (Tuned + Sqrt-Balanced)"]
-    best_row = results_df[results_df["model"].isin(candidates)].sort_values(
-        by=["dissat_roc_auc", "weighted_f1", "macro_f1"], ascending=False
+    candidates = [
+        "LightGBM (CV Tuned + Sqrt-Balanced)",
+        "LightGBM (Unweighted Baseline)",
+        "XGBoost (Tuned + Sqrt-Balanced)",
+        "XGBoost (Tuned + Matrix Calibrated)",
+    ]
+    cand_df = results_df[results_df["model"].isin(candidates)].copy()
+    max_auc = float(cand_df["dissat_roc_auc"].max())
+    near_peak = cand_df[cand_df["dissat_roc_auc"] >= max_auc - 0.001]
+    best_row = near_peak.sort_values(
+        by=["dissat_brier_score", "log_loss", "dissat_roc_auc"], ascending=[True, True, False]
     ).iloc[0]
     best_name = str(best_row["model"])
     best_estimator = fitted_models[best_name]
@@ -367,23 +454,31 @@ def train_and_benchmark(
         slice_cols=["channel_name", "Tenure Bucket", "category"],
     )
     shap_sample_n = min(3000, X_te_mat.shape[0])
+    shap_tree_estimator = (
+        best_estimator.estimator
+        if isinstance(best_estimator, ZeroIndexedEstimatorWrapper)
+        else best_estimator
+    )
     shap_df = compute_native_treeshap_importance(
-        best_estimator, X_te_mat[:shap_sample_n], feat_names
+        shap_tree_estimator, X_te_mat[:shap_sample_n], feat_names
     )
 
     if save_artifacts:
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
+        clf_step = (
+            best_estimator
+            if isinstance(best_estimator, ZeroIndexedEstimatorWrapper)
+            else ZeroIndexedEstimatorWrapper(best_estimator)
+        )
+        clf_step.classes_ = np.array(CSAT_CLASSES, dtype=int)
         full_pipeline = Pipeline(
             [
                 ("features", fe_full),
-                ("classifier", ZeroIndexedEstimatorWrapper(best_estimator)),
+                ("classifier", clf_step),
             ]
         )
-        # Note: both fe_full and best_estimator are already fitted on X_train, y_train!
-        # Set fitted attributes cleanly on wrapper so pipeline works directly for inference.
-        full_pipeline.named_steps["classifier"].classes_ = np.array(CSAT_CLASSES, dtype=int)
         joblib.dump(full_pipeline, MODELS_DIR / "flipkart_csat_pipeline.joblib", compress=3)
         results_df.to_csv(REPORTS_DIR / "model_benchmark.csv", index=False)
         boot_ci.to_csv(REPORTS_DIR / "bootstrap_ci.csv")
@@ -392,6 +487,8 @@ def train_and_benchmark(
 
         metadata = {
             "best_model_name": best_name,
+            "calibration_method": "oof_multinomial_logistic_matrix" if isinstance(clf_step, ZeroIndexedEstimatorWrapper) and clf_step.calibrator is not None else "none",
+            "decision_prior_alpha": best_alpha if best_name == "XGBoost (Tuned + Matrix Calibrated)" else 0.0,
             "best_lgb_cv_params": rs_lgb.best_params_,
             "best_lgb_cv_score_f1_weighted": float(rs_lgb.best_score_),
             "train_rows": int(len(X_train)),
@@ -414,8 +511,19 @@ def train_and_benchmark(
 
 if __name__ == "__main__":
     summary = train_and_benchmark(save_artifacts=True)
-    print("\n=== FINAL BENCHMARK TABLE ===")
-    cols = ["model", "accuracy", "balanced_accuracy", "macro_f1", "weighted_f1", "quadratic_kappa", "dissat_roc_auc", "dissat_pr_auc"]
-    print(summary["results_df"][cols].round(4).to_string(index=False))
-    print("\n=== TOP 15 NATIVE TREESHAP DRIVERS ===")
-    print(summary["shap_df"].head(15).round(5).to_string(index=False))
+    print("\n=== FINAL BENCHMARK TABLE ===", flush=True)
+    cols = [
+        "model",
+        "accuracy",
+        "balanced_accuracy",
+        "macro_f1",
+        "weighted_f1",
+        "quadratic_kappa",
+        "log_loss",
+        "dissat_brier_score",
+        "dissat_roc_auc",
+        "dissat_pr_auc",
+    ]
+    print(summary["results_df"][cols].round(4).to_string(index=False), flush=True)
+    print("\n=== TOP 15 NATIVE TREESHAP DRIVERS ===", flush=True)
+    print(summary["shap_df"].head(15).round(5).to_string(index=False), flush=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
@@ -69,12 +69,22 @@ def repair_and_extract_datetimes(df: pd.DataFrame) -> pd.DataFrame:
 
     rep_dt = _parse_datetime_series(out["Issue_reported at"], dayfirst=True)
     res_dt = _parse_datetime_series(out["issue_responded"], dayfirst=True)
-    surv_dt = pd.to_datetime(out["Survey_response_Date"], format="%d-%b-%y", errors="coerce")
-    if surv_dt.isna().any() and out["Survey_response_Date"].notna().any():
-        fallback_surv = pd.to_datetime(out["Survey_response_Date"], errors="coerce")
+    surv_raw = (
+        out["Survey_response_Date"]
+        if "Survey_response_Date" in out.columns
+        else pd.Series(pd.NA, index=out.index, dtype="string")
+    )
+    surv_dt = pd.to_datetime(surv_raw, format="%d-%b-%y", errors="coerce")
+    if surv_dt.isna().any() and surv_raw.notna().any():
+        fallback_surv = pd.to_datetime(surv_raw, errors="coerce")
         surv_dt = surv_dt.fillna(fallback_surv)
 
-    ord_dt = _parse_datetime_series(out["order_date_time"], dayfirst=True)
+    ord_raw = (
+        out["order_date_time"]
+        if "order_date_time" in out.columns
+        else pd.Series(pd.NA, index=out.index, dtype="string")
+    )
+    ord_dt = _parse_datetime_series(ord_raw, dayfirst=True)
     future_ord_mask = ord_dt.notna() & rep_dt.notna() & (ord_dt > rep_dt)
     if future_ord_mask.any():
         reparsed_mmdd = _parse_datetime_series(
@@ -130,14 +140,37 @@ def clean_base_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     out = repair_and_extract_datetimes(df)
 
     # Explicit structural missingness indicators (computed before filling)
-    out["has_customer_remarks"] = out["Customer Remarks"].notna().astype(np.int8)
-    out["has_order_id"] = out["Order_id"].notna().astype(np.int8)
-    out["has_order_metadata"] = out["order_date_time"].notna().astype(np.int8)
-    out["has_connected_handling_time"] = (
-        out["connected_handling_time"].notna().astype(np.int8)
+    remarks_s = (
+        out["Customer Remarks"]
+        if "Customer Remarks" in out.columns
+        else pd.Series(pd.NA, index=out.index, dtype="string")
+    )
+    order_id_s = (
+        out["Order_id"]
+        if "Order_id" in out.columns
+        else pd.Series(pd.NA, index=out.index, dtype="string")
+    )
+    order_dt_s = (
+        out["order_date_time"]
+        if "order_date_time" in out.columns
+        else pd.Series(pd.NA, index=out.index, dtype="string")
+    )
+    handle_s = (
+        out["connected_handling_time"]
+        if "connected_handling_time" in out.columns
+        else pd.Series(np.nan, index=out.index, dtype="float64")
     )
 
-    # Clean string columns safely
+    out["has_customer_remarks"] = remarks_s.notna().astype(np.int8)
+    out["has_order_id"] = order_id_s.notna().astype(np.int8)
+    out["has_order_metadata"] = order_dt_s.notna().astype(np.int8)
+    out["has_connected_handling_time"] = handle_s.notna().astype(np.int8)
+    if "Customer Remarks" not in out.columns:
+        out["Customer Remarks"] = remarks_s
+    if "connected_handling_time" not in out.columns:
+        out["connected_handling_time"] = handle_s
+
+    # Clean string columns safely (cast via pandas StringDtype first to avoid object/NaN coercion warnings)
     str_cols: Iterable[str] = [
         "channel_name",
         "category",
@@ -153,26 +186,47 @@ def clean_base_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         if col in out.columns:
             out[col] = (
                 out[col]
+                .astype("string")
                 .fillna("Missing")
-                .astype(str)
                 .str.strip()
-                .replace({"": "Missing", "nan": "Missing", "None": "Missing"})
+                .replace({"": "Missing", "nan": "Missing", "None": "Missing", "NA": "Missing", "N/A": "Missing"})
+                .astype(str)
             )
+        else:
+            out[col] = "Missing"
 
     if "Customer_City" in out.columns:
         out["Customer_City"] = (
             out["Customer_City"]
+            .astype("string")
             .fillna("Missing")
-            .astype(str)
             .str.strip()
             .str.upper()
-            .replace({"": "MISSING", "NAN": "MISSING", "NONE": "MISSING", "MISSING": "Missing"})
+            .replace(
+                {
+                    "": "Missing",
+                    "NAN": "Missing",
+                    "NONE": "Missing",
+                    "NA": "Missing",
+                    "N/A": "Missing",
+                    "NULL": "Missing",
+                    "MISSING": "Missing",
+                }
+            )
+            .astype(str)
         )
+    else:
+        out["Customer_City"] = "Missing"
 
     out["Customer Remarks"] = out["Customer Remarks"].astype("string").fillna("").astype(str)
 
     # Item price cleanup: coerce numeric, keep non-negative, add log1p feature
-    out["Item_price"] = pd.to_numeric(out["Item_price"], errors="coerce")
+    price_s = (
+        out["Item_price"]
+        if "Item_price" in out.columns
+        else pd.Series(np.nan, index=out.index, dtype="float64")
+    )
+    out["Item_price"] = pd.to_numeric(price_s, errors="coerce")
     out.loc[out["Item_price"] < 0, "Item_price"] = np.nan
     out["log1p_item_price"] = np.log1p(out["Item_price"])
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.linear_model import LogisticRegression
 
 from src.config import MODELS_DIR
 from src.data_cleaning import clean_base_dataframe, repair_and_extract_datetimes
-from src.feature_engineering import FlipkartFeatureEngineer
+from src.feature_engineering import FlipkartFeatureEngineer, OutOfFoldBayesianEncoder
 from src.predict import CSATPredictor
-from src.text_preprocessing import extract_text_meta_features, preprocess_remark
+from src.text_preprocessing import extract_text_meta_features, normalize_token, preprocess_remark
+from src.wrappers import ZeroIndexedEstimatorWrapper
 
 
 def _make_sample_df() -> pd.DataFrame:
@@ -153,6 +155,17 @@ def test_negation_aware_text_preprocessing() -> None:
     assert "http" not in cleaned
     assert "999" not in cleaned
 
+    # Morphological safety guards on -ly, -ed, and doubled consonants
+    assert normalize_token("reply") == "reply"
+    assert normalize_token("speed") == "speed"
+    assert normalize_token("exceed") == "exceed"
+    assert normalize_token("early") == "early"
+    assert normalize_token("called") == "call"
+    assert normalize_token("missed") == "miss"
+    assert normalize_token("cancelled") == "cancel"
+    assert normalize_token("shipping") == "ship"
+    assert normalize_token("happily") == "happy"
+
     meta = extract_text_meta_features(
         pd.Series(["It's not good!!", "Very good helpful??"])
     )
@@ -160,6 +173,89 @@ def test_negation_aware_text_preprocessing() -> None:
     assert meta.loc[0, "lex_negation_count"] == 1
     assert meta.loc[1, "lex_pos_count"] >= 2
     assert meta.loc[1, "remarks_qmark_count"] == 2
+
+    # All-NaN float64 Series edge case
+    nan_meta = extract_text_meta_features(pd.Series([np.nan, np.nan], dtype="float64"))
+    assert len(nan_meta) == 2
+    assert (nan_meta["remarks_char_len"] == 0).all()
+
+
+def test_clean_base_dataframe_minimal_schema_and_all_nan_cols() -> None:
+    minimal = pd.DataFrame(
+        [
+            {
+                "channel_name": "Inbound",
+                "category": "Returns",
+                "Sub-category": "Reverse Pickup Enquiry",
+                "Issue_reported at": "27/08/2023 17:48",
+                "issue_responded": "27/08/2023 17:52",
+                "Customer_City": np.nan,
+                "Product_category": np.nan,
+                "Agent_name": "Agent Alpha",
+                "Supervisor": "Sup One",
+                "Manager": "John Smith",
+                "Tenure Bucket": ">90",
+                "Agent Shift": "Morning",
+            }
+        ]
+    )
+    cleaned = clean_base_dataframe(minimal)
+    assert cleaned.loc[0, "Customer_City"] == "Missing"
+    assert cleaned.loc[0, "Product_category"] == "Missing"
+    assert cleaned.loc[0, "has_order_id"] == 0
+    assert cleaned.loc[0, "has_customer_remarks"] == 0
+    assert np.isnan(cleaned.loc[0, "Item_price"])
+
+
+def test_oof_encoder_sat_cutoff_and_wrapper_decision_weights() -> None:
+    df_small = _make_sample_df().iloc[[0, 1, 3, 4]].copy()  # classes {5, 1, 2, 3} -> drop row 0 for {1,2,3,4}
+    df_no5 = _make_sample_df().iloc[[1, 2, 3, 4]].copy()
+    train_no5 = pd.concat([df_no5] * 2, ignore_index=True)
+    enc = OutOfFoldBayesianEncoder(cols=["Agent_name"], n_splits=2)
+    enc.fit(train_no5.drop(columns=["CSAT Score"]), train_no5["CSAT Score"])
+    assert enc.sat_cutoff_ == 4.0
+
+    # Wrapper calibration + decision weights unit check
+    rng = np.random.default_rng(42)
+    X_dummy = rng.normal(size=(40, 4))
+    y_dummy = np.tile(np.array([1, 2, 3, 4, 5]), 8)
+    base_lr = LogisticRegression(max_iter=200, random_state=42)
+    base_lr.fit(X_dummy, y_dummy - 1)
+    cal = LogisticRegression(max_iter=200, random_state=42)
+    cal.fit(np.log(np.clip(base_lr.predict_proba(X_dummy), 1e-12, 1.0)), y_dummy - 1)
+    wrapper = ZeroIndexedEstimatorWrapper(
+        estimator=base_lr,
+        calibrator=cal,
+        decision_weights=np.array([2.0, 1.0, 1.0, 1.0, 0.5]),
+    )
+    wrapper.classes_ = np.array([1, 2, 3, 4, 5])
+    probs = wrapper.predict_proba(X_dummy[:5])
+    preds = wrapper.predict(X_dummy[:5])
+    assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
+    assert set(preds).issubset({1, 2, 3, 4, 5})
+
+
+def test_native_treeshap_handles_sparse_lgbm_and_xgb() -> None:
+    from lightgbm import LGBMClassifier
+    from scipy import sparse
+    from xgboost import XGBClassifier
+
+    from src.evaluate import compute_native_treeshap_importance
+
+    rng = np.random.default_rng(7)
+    X_sp = sparse.csr_matrix(rng.normal(size=(50, 6)))
+    y = np.tile(np.array([0, 1, 2, 3, 4]), 10)
+    feat_names = [f"f_{i}" for i in range(6)]
+
+    lgb = LGBMClassifier(n_estimators=5, verbose=-1, random_state=42).fit(X_sp, y)
+    xgb = XGBClassifier(n_estimators=5, random_state=42).fit(X_sp, y)
+
+    df_lgb = compute_native_treeshap_importance(lgb, X_sp[:10], feat_names)
+    df_xgb = compute_native_treeshap_importance(xgb, X_sp[:10], feat_names)
+    assert df_lgb.shape == (6, 4)
+    assert df_xgb.shape == (6, 4)
+    assert (df_lgb["mean_abs_shap"] >= 0).all()
+    assert (df_xgb["mean_abs_shap"] >= 0).all()
 
 
 def test_feature_engineer_handles_unseen_categories_and_nulls() -> None:
@@ -202,3 +298,12 @@ def test_saved_pipeline_inference_sanity() -> None:
     assert np.allclose(prob_sum, 1.0, atol=1e-3)
     # Dissatisfied ticket ("not good, pathetic delay") should have higher risk than "Very good service!!"
     assert preds.loc[1, "dissatisfaction_risk_prob"] > preds.loc[0, "dissatisfaction_risk_prob"]
+
+    # Single-ticket dict API sanity check
+    single_out = predictor.predict_single(df.iloc[0].to_dict())
+    assert single_out["predicted_csat"] in {1, 2, 3, 4, 5}
+
+    # Missing required operational column raises informative ValueError
+    bad_df = df.drop(columns=["channel_name"])
+    with pytest.raises(ValueError, match="Missing required operational feature column"):
+        predictor.predict_df(bad_df)

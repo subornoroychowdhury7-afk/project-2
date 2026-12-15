@@ -6,7 +6,7 @@ import html
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 import altair as alt
 import numpy as np
@@ -454,20 +454,45 @@ def load_eda_dataset() -> pd.DataFrame | None:
     return clean
 
 
+@st.cache_data
+def get_sample_batch(sample_n: int, random_state: int = 42) -> pd.DataFrame | None:
+    if not Path(DATA_PATH).exists():
+        return None
+    raw = load_raw_data(DATA_PATH)
+    return raw.sample(n=min(sample_n, len(raw)), random_state=random_state).reset_index(drop=True)
+
+
 def compute_single_ticket_shap(
     predictor: CSATPredictor, ticket_df: pd.DataFrame, top_k: int = 10
 ) -> pd.DataFrame:
-    """Compute exact TreeSHAP drivers for a single ticket using fitted XGBoost booster."""
+    """Compute exact native TreeSHAP drivers for a single ticket (XGBoost or LightGBM)."""
     fe = predictor.pipeline.named_steps["features"]
     wrapper = predictor.pipeline.named_steps["classifier"]
-    xgb_model = wrapper.estimator
+    tree_model = wrapper.estimator if hasattr(wrapper, "estimator") else wrapper
     X_mat = fe.transform(ticket_df)
     feat_names = fe.get_feature_names_out()
-    dmat = xgb.DMatrix(X_mat)
-    contribs = xgb_model.get_booster().predict(dmat, pred_contribs=True)[0]  # (5, n_feat + 1)
+    n_feat = len(feat_names)
+
+    model_name = type(tree_model).__name__
+    if "XGB" in model_name:
+        dmat = xgb.DMatrix(X_mat)
+        contribs = np.asarray(tree_model.get_booster().predict(dmat, pred_contribs=True))[0]
+    elif "LGBM" in model_name:
+        from scipy import sparse as sp
+
+        raw_c = tree_model.predict(X_mat, pred_contrib=True)
+        if isinstance(raw_c, list) or (isinstance(raw_c, np.ndarray) and raw_c.dtype == object):
+            per_cls = [c.toarray() if sp.issparse(c) else np.asarray(c) for c in list(raw_c)]
+            contribs = np.stack(per_cls, axis=1)[0]
+        else:
+            arr = raw_c.toarray() if sp.issparse(raw_c) else np.asarray(raw_c)
+            contribs = arr.reshape(1, 5, n_feat + 1)[0]
+    else:
+        raise ValueError(f"Unsupported estimator type for TreeSHAP: {model_name}")
+
     # Dissatisfaction risk shift ~ CSAT=1 contribution minus CSAT=5 contribution
-    csat1_contrib = contribs[0, : len(feat_names)]
-    csat5_contrib = contribs[4, : len(feat_names)]
+    csat1_contrib = contribs[0, :n_feat]
+    csat5_contrib = contribs[4, :n_feat]
     risk_shift = csat1_contrib - csat5_contrib
     df_local = pd.DataFrame(
         {
@@ -611,24 +636,53 @@ with tab_predict:
         },
     }
 
-    if "preset" not in st.session_state:
-        st.session_state.preset = PRESETS["angry"]
+    def _apply_preset(preset_key: str) -> None:
+        p = PRESETS[preset_key]
+        st.session_state["active_preset"] = preset_key
+        st.session_state["w_channel"] = p["channel"] if p["channel"] in CHANNELS else CHANNELS[0]
+        st.session_state["w_category"] = p["category"] if p["category"] in CATEGORIES else CATEGORIES[0]
+        subs = SUBCATS_BY_CAT.get(st.session_state["w_category"], ["General Enquiry"])
+        st.session_state["w_subcat"] = p["subcat"] if p["subcat"] in subs else subs[0]
+        st.session_state["w_prod_cat"] = p["prod_cat"] if p["prod_cat"] in PRODUCT_CATS else PRODUCT_CATS[0]
+        st.session_state["w_price"] = float(p["price"])
+        st.session_state["w_resp_min"] = int(p["resp_min"])
+        st.session_state["w_order_days"] = int(p["order_days"])
+        st.session_state["w_city"] = p["city"] if p["city"] in CITIES else CITIES[0]
+        st.session_state["w_tenure"] = p["tenure"] if p["tenure"] in TENURES else TENURES[0]
+        st.session_state["w_shift"] = p["shift"] if p["shift"] in SHIFTS else SHIFTS[0]
+        st.session_state["w_manager"] = p["manager"] if p["manager"] in MANAGERS else MANAGERS[0]
+        st.session_state["w_sup"] = p["supervisor"] if p["supervisor"] in SUPERVISORS else SUPERVISORS[0]
+        st.session_state["w_agent"] = p["agent"] if p["agent"] in AGENTS else AGENTS[0]
+        st.session_state["w_remarks"] = str(p["remarks"])
+
+    if "w_channel" not in st.session_state:
+        _apply_preset("angry")
 
     p_col1, p_col2, p_col3, p_col4 = st.columns([1.4, 1.4, 1.6, 5.6])
     with p_col1:
-        if st.button("Load High-Risk Angry Email", width="stretch"):
-            st.session_state.preset = PRESETS["angry"]
-            st.rerun()
+        st.button(
+            "Load High-Risk Angry Email",
+            key="btn_preset_angry",
+            on_click=_apply_preset,
+            args=("angry",),
+            width="stretch",
+        )
     with p_col2:
-        if st.button("Load Happy Fast Outcall", width="stretch"):
-            st.session_state.preset = PRESETS["happy"]
-            st.rerun()
+        st.button(
+            "Load Happy Fast Outcall",
+            key="btn_preset_happy",
+            on_click=_apply_preset,
+            args=("happy",),
+            width="stretch",
+        )
     with p_col3:
-        if st.button("Load Pre-Survey (No Text)", width="stretch"):
-            st.session_state.preset = PRESETS["presurvey"]
-            st.rerun()
-
-    cur = st.session_state.preset
+        st.button(
+            "Load Pre-Survey (No Text)",
+            key="btn_preset_presurvey",
+            on_click=_apply_preset,
+            args=("presurvey",),
+            width="stretch",
+        )
 
     col_form, col_result = st.columns([1.08, 1.0])
 
@@ -638,62 +692,54 @@ with tab_predict:
 
         r1c1, r1c2, r1c3 = st.columns(3)
         with r1c1:
-            ch_idx = CHANNELS.index(cur["channel"]) if cur["channel"] in CHANNELS else 0
-            channel_val = st.selectbox("Channel", CHANNELS, index=ch_idx)
+            channel_val = st.selectbox("Channel", CHANNELS, key="w_channel")
         with r1c2:
-            cat_idx = CATEGORIES.index(cur["category"]) if cur["category"] in CATEGORIES else 0
-            category_val = st.selectbox("Category", CATEGORIES, index=cat_idx)
+            category_val = st.selectbox("Category", CATEGORIES, key="w_category")
         with r1c3:
             avail_subs = SUBCATS_BY_CAT.get(category_val, ["General Enquiry"])
-            sub_idx = avail_subs.index(cur["subcat"]) if cur["subcat"] in avail_subs else 0
-            subcat_val = st.selectbox("Sub-category", avail_subs, index=sub_idx)
+            if st.session_state.get("w_subcat") not in avail_subs:
+                st.session_state["w_subcat"] = avail_subs[0]
+            subcat_val = st.selectbox("Sub-category", avail_subs, key="w_subcat")
 
         r2c1, r2c2, r2c3 = st.columns(3)
         with r2c1:
-            prod_idx = PRODUCT_CATS.index(cur["prod_cat"]) if cur["prod_cat"] in PRODUCT_CATS else 0
-            prod_cat_val = st.selectbox("Product Category", PRODUCT_CATS, index=prod_idx)
+            prod_cat_val = st.selectbox("Product Category", PRODUCT_CATS, key="w_prod_cat")
         with r2c2:
             item_price_val = st.number_input(
-                "Item Price (INR)", min_value=0.0, max_value=250000.0, value=float(cur["price"]), step=250.0
+                "Item Price (INR)", min_value=0.0, max_value=250000.0, step=250.0, key="w_price"
             )
         with r2c3:
-            city_idx = CITIES.index(cur["city"]) if cur["city"] in CITIES else 0
-            city_val = st.selectbox("Customer City", CITIES, index=city_idx)
+            city_val = st.selectbox("Customer City", CITIES, key="w_city")
 
         r3c1, r3c2 = st.columns(2)
         with r3c1:
             resp_min_val = st.slider(
-                "Response Latency (minutes)", min_value=0, max_value=1440, value=int(cur["resp_min"]), step=1
+                "Response Latency (minutes)", min_value=0, max_value=1440, step=1, key="w_resp_min"
             )
         with r3c2:
             order_days_val = st.slider(
-                "Order-to-Issue Age (days)", min_value=0, max_value=60, value=int(cur["order_days"]), step=1
+                "Order-to-Issue Age (days)", min_value=0, max_value=60, step=1, key="w_order_days"
             )
 
         r4c1, r4c2, r4c3 = st.columns(3)
         with r4c1:
-            ten_idx = TENURES.index(cur["tenure"]) if cur["tenure"] in TENURES else 0
-            tenure_val = st.selectbox("Agent Tenure", TENURES, index=ten_idx)
+            tenure_val = st.selectbox("Agent Tenure", TENURES, key="w_tenure")
         with r4c2:
-            sh_idx = SHIFTS.index(cur["shift"]) if cur["shift"] in SHIFTS else 0
-            shift_val = st.selectbox("Agent Shift", SHIFTS, index=sh_idx)
+            shift_val = st.selectbox("Agent Shift", SHIFTS, key="w_shift")
         with r4c3:
-            mgr_idx = MANAGERS.index(cur["manager"]) if cur["manager"] in MANAGERS else 0
-            manager_val = st.selectbox("Manager", MANAGERS, index=mgr_idx)
+            manager_val = st.selectbox("Manager", MANAGERS, key="w_manager")
 
         r5c1, r5c2 = st.columns(2)
         with r5c1:
-            sup_idx = SUPERVISORS.index(cur["supervisor"]) if cur["supervisor"] in SUPERVISORS else 0
-            sup_val = st.selectbox("Supervisor", SUPERVISORS, index=sup_idx)
+            sup_val = st.selectbox("Supervisor", SUPERVISORS, key="w_sup")
         with r5c2:
-            ag_idx = AGENTS.index(cur["agent"]) if cur["agent"] in AGENTS else 0
-            agent_val = st.selectbox("Agent Name", AGENTS, index=ag_idx)
+            agent_val = st.selectbox("Agent Name", AGENTS, key="w_agent")
 
         remarks_val = st.text_area(
             "Customer Remarks (Leave blank for Pre-Survey Operational Scoring)",
-            value=cur["remarks"],
             height=85,
             placeholder="e.g., Not resolved at all, technician never visited...",
+            key="w_remarks",
         )
         st.markdown("</div>", unsafe_allow_html=True)
 
@@ -863,7 +909,7 @@ with tab_batch:
         except Exception as err:
             st.error(f"Could not parse uploaded CSV: {err}")
     elif eda_df is not None:
-        batch_df = load_raw_data(DATA_PATH).sample(n=min(sample_n, 85907), random_state=42).reset_index(drop=True)
+        batch_df = get_sample_batch(sample_n)
 
     if batch_df is not None:
         try:
@@ -986,6 +1032,8 @@ with tab_batch:
                 """,
                 unsafe_allow_html=True,
             )
+        except ValueError as err:
+            st.warning(f"Schema validation error in batch input: {err}")
         except Exception as err:
             st.error(f"Batch scoring failed: {err}")
 
@@ -1137,15 +1185,48 @@ with tab_model:
     slice_df = reports.get("slices")
     shap_df = reports.get("shap")
 
+    champ_name = str(model_meta.get("best_model_name", "XGBoost Champion"))
+    test_met = model_meta.get("test_metrics", {})
+    roc_val = float(test_met.get("dissat_roc_auc", 0.0))
+    pr_val = float(test_met.get("dissat_pr_auc", 0.0))
+    qwk_val = float(test_met.get("quadratic_kappa", 0.0))
+    acc_val = float(test_met.get("accuracy", 0.0))
+    ll_val = float(test_met.get("log_loss", 0.0))
+    brier_val = float(test_met.get("dissat_brier_score", 0.0))
+    test_n = int(model_meta.get("test_rows", 17182))
+
+    roc_ci_delta = "Held-out test ROC-AUC"
+    if boot_df is not None and not boot_df.empty:
+        b_col = "metric" if "metric" in boot_df.columns else boot_df.columns[0]
+        roc_rows = boot_df[boot_df[b_col].astype(str) == "dissat_roc_auc"]
+        if not roc_rows.empty:
+            r0 = roc_rows.iloc[0]
+            lo = r0.get("ci_lower_95", r0.get("ci_low_95"))
+            hi = r0.get("ci_upper_95", r0.get("ci_high_95"))
+            if pd.notna(lo) and pd.notna(hi):
+                roc_ci_delta = f"95% CI [{float(lo):.4f}, {float(hi):.4f}]"
+
+    ops_auc_str = ""
+    if bench_df is not None:
+        ops_match = bench_df[bench_df["model"].str.contains("Operational-Only", na=False)]
+        if not ops_match.empty:
+            ops_auc_str = f" | Ops-Only AUC: {float(ops_match.iloc[0]['dissat_roc_auc']):.4f}"
+
+    cal_label = (
+        f"Calibrated (alpha={float(model_meta.get('decision_prior_alpha', 0.0)):.2f})"
+        if model_meta.get("calibration_method") == "oof_multinomial_logistic_matrix"
+        else "Standard Weighting"
+    )
+
     mk1, mk2, mk3, mk4 = st.columns(4)
     with mk1:
-        metric_card("Champion Model", "XGBoost Tuned", delta="Sqrt-Balanced Weights", delta_type="up")
+        metric_card("Champion Model", champ_name, delta=cal_label, delta_type="up")
     with mk2:
-        metric_card("Dissat ROC-AUC", "0.8105", delta="95% CI [0.8018, 0.8192]", delta_type="up")
+        metric_card("Dissat ROC-AUC", f"{roc_val:.4f}", delta=roc_ci_delta, delta_type="up")
     with mk3:
-        metric_card("Dissat PR-AUC", "0.5736", delta="3.27x random baseline", delta_type="up")
+        metric_card("Calibration Loss", f"{ll_val:.4f}", delta=f"Brier: {brier_val:.4f} | PR-AUC: {pr_val:.4f}", delta_type="up")
     with mk4:
-        metric_card("Quadratic Kappa", "0.4380", delta="Acc: 71.80% | Ops-Only: 0.7270", delta_type="up")
+        metric_card("Quadratic Kappa", f"{qwk_val:.4f}", delta=f"Acc: {acc_val*100:.2f}%{ops_auc_str}", delta_type="up")
 
     mc1, mc2 = st.columns(2)
     with mc1:
@@ -1156,6 +1237,7 @@ with tab_model:
                 "Random Forest (Tuned + Balanced Subsample)",
                 "LightGBM (CV Tuned + Sqrt-Balanced)",
                 "XGBoost (Tuned + Sqrt-Balanced)",
+                "XGBoost (Tuned + Matrix Calibrated)",
                 "LightGBM (Operational-Only Pre-Survey Ablation)",
                 "LightGBM (Temporal Split Aug 25-31)",
             ]
@@ -1177,8 +1259,8 @@ with tab_model:
                 )
             )
             render_chart_card(
-                "Model Paradigm, Ablation & Temporal Benchmark",
-                "Comparing linear, bagging, GBDT, pre-survey operational-only, and temporal holdout",
+                "Model Paradigm, Calibration, Ablation & Temporal Benchmark",
+                "Comparing linear, bagging, GBDT, calibrated XGBoost, pre-survey, and temporal holdout",
                 bench_chart,
                 height=340,
             )
@@ -1210,16 +1292,18 @@ with tab_model:
     if bench_df is not None:
         bench_rows = ""
         for _, r in bench_df.iterrows():
-            is_champ = "XGBoost (Tuned" in str(r["model"])
+            is_champ = str(r["model"]) == champ_name
             badge = '<span class="badge badge-blue">CHAMPION</span>' if is_champ else ""
+            brier_cell = f"{r['dissat_brier_score']:.4f}" if "dissat_brier_score" in r and pd.notna(r["dissat_brier_score"]) else "—"
             bench_rows += (
                 "<tr>"
                 f"<td><b>{html.escape(str(r['model']))}</b> {badge}</td>"
                 f"<td class='mono'>{r['accuracy']:.4f}</td>"
                 f"<td class='mono'>{r['balanced_accuracy']:.4f}</td>"
                 f"<td class='mono'>{r['macro_f1']:.4f}</td>"
-                f"<td class='mono'>{r['weighted_f1']:.4f}</td>"
                 f"<td class='mono'>{r['quadratic_kappa']:.4f}</td>"
+                f"<td class='mono'>{r['log_loss']:.4f}</td>"
+                f"<td class='mono'>{brier_cell}</td>"
                 f"<td class='mono'><b>{r['dissat_roc_auc']:.4f}</b></td>"
                 f"<td class='mono'>{r['dissat_pr_auc']:.4f}</td>"
                 "</tr>"
@@ -1227,17 +1311,53 @@ with tab_model:
         st.markdown(
             f"""
             <div class="panel-card">
-                <div class="chart-title">Complete Model Evaluation Matrix (Test Set N = 17,182)</div>
+                <div class="chart-title">Complete Model Evaluation Matrix (Test Set N = {test_n:,})</div>
                 <div class="chart-subtitle">Evaluated across identical fixed stratified split plus chronological holdout</div>
                 <div class="table-scroll">
                     <table class="data-table">
                         <thead>
                             <tr>
                                 <th>Model</th><th>Accuracy</th><th>Bal Acc</th><th>Macro F1</th>
-                                <th>Weighted F1</th><th>Quad Kappa</th><th>Dissat ROC-AUC</th><th>Dissat PR-AUC</th>
+                                <th>Quad Kappa</th><th>LogLoss</th><th>Brier</th><th>Dissat ROC-AUC</th><th>Dissat PR-AUC</th>
                             </tr>
                         </thead>
                         <tbody>{bench_rows}</tbody>
+                    </table>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    if boot_df is not None and not boot_df.empty:
+        boot_tbl = boot_df.copy()
+        metric_col = "metric" if "metric" in boot_tbl.columns else boot_tbl.columns[0]
+        boot_rows = ""
+        for _, r in boot_tbl.iterrows():
+            est = r.get("mean", r.get("estimate", 0.0))
+            std_v = r.get("std", 0.0)
+            lo = r.get("ci_lower_95", r.get("ci_low_95", 0.0))
+            hi = r.get("ci_upper_95", r.get("ci_high_95", 0.0))
+            boot_rows += (
+                "<tr>"
+                f"<td><b>{html.escape(str(r[metric_col]))}</b></td>"
+                f"<td class='mono'>{float(est):.4f}</td>"
+                f"<td class='mono'>{float(std_v):.4f}</td>"
+                f"<td class='mono'>{float(lo):.4f}</td>"
+                f"<td class='mono'>{float(hi):.4f}</td>"
+                "</tr>"
+            )
+        st.markdown(
+            f"""
+            <div class="panel-card">
+                <div class="chart-title">Bootstrap 95% Confidence Intervals ({html.escape(champ_name)})</div>
+                <div class="chart-subtitle">Non-parametric stratified test-set resampling uncertainty bounds (300 iterations)</div>
+                <div class="table-scroll">
+                    <table class="data-table">
+                        <thead>
+                            <tr><th>Metric</th><th>Mean</th><th>Std</th><th>95% CI Lower</th><th>95% CI Upper</th></tr>
+                        </thead>
+                        <tbody>{boot_rows}</tbody>
                     </table>
                 </div>
             </div>
@@ -1262,7 +1382,7 @@ with tab_model:
         st.markdown(
             f"""
             <div class="panel-card">
-                <div class="chart-title">Operational Slice Error Analysis (XGBoost Champion)</div>
+                <div class="chart-title">Operational Slice Error Analysis ({html.escape(champ_name)})</div>
                 <div class="chart-subtitle">Verifying consistent discrimination across support channels, tenure tiers, and categories</div>
                 <div class="table-scroll">
                     <table class="data-table">

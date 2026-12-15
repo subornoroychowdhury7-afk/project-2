@@ -4,15 +4,28 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, Iterable, Tuple, Union
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.pipeline import Pipeline
 
 from src.config import MODELS_DIR, TARGET_COL
 
 DEFAULT_MODEL_PATH = MODELS_DIR / "flipkart_csat_pipeline.joblib"
+REQUIRED_INFERENCE_COLUMNS: Tuple[str, ...] = (
+    "channel_name",
+    "category",
+    "Sub-category",
+    "Issue_reported at",
+    "issue_responded",
+    "Agent_name",
+    "Supervisor",
+    "Manager",
+    "Tenure Bucket",
+    "Agent Shift",
+)
 
 
 class CSATPredictor:
@@ -24,11 +37,28 @@ class CSATPredictor:
             raise FileNotFoundError(f"Saved model artifact not found at: {path}")
         self.pipeline = joblib.load(path)
 
+    @staticmethod
+    def _validate_and_prepare(df: pd.DataFrame) -> pd.DataFrame:
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            raise ValueError("Input must be a non-empty pandas DataFrame.")
+        missing = [c for c in REQUIRED_INFERENCE_COLUMNS if c not in df.columns]
+        if missing:
+            raise ValueError(
+                "Missing required operational feature column(s): " + ", ".join(missing)
+            )
+        return df.drop(columns=[TARGET_COL], errors="ignore")
+
     def predict_df(self, df: pd.DataFrame) -> pd.DataFrame:
         """Predict CSAT score (1-5), dissatisfaction probability (CSAT<=3), and action tier."""
-        features = df.drop(columns=[TARGET_COL], errors="ignore")
-        preds = self.pipeline.predict(features)
-        probs = self.pipeline.predict_proba(features)
+        features = self._validate_and_prepare(df)
+        if isinstance(self.pipeline, Pipeline) and len(self.pipeline.steps) >= 2:
+            transformed = self.pipeline[:-1].transform(features)
+            clf = self.pipeline[-1]
+            probs = np.asarray(clf.predict_proba(transformed), dtype=np.float64)
+            preds = np.asarray(clf.predict(transformed), dtype=int)
+        else:
+            probs = np.asarray(self.pipeline.predict_proba(features), dtype=np.float64)
+            preds = np.asarray(self.pipeline.predict(features), dtype=int)
         p_dissat = probs[:, :3].sum(axis=1)
         p_severe = probs[:, :2].sum(axis=1)
 

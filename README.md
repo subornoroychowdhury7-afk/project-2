@@ -1,9 +1,12 @@
 # Flipkart Customer Service Satisfaction (CSAT) — End-to-End ML & NLP Pipeline
 
+[![Live Streamlit App](https://img.shields.io/badge/Live%20App-flipkartt.streamlit.app-FF4B4B?logo=streamlit&logoColor=white)](https://flipkartt.streamlit.app/)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.5%2B-orange.svg)](https://scikit-learn.org/)
 [![XGBoost](https://img.shields.io/badge/XGBoost-2.1%2B-red.svg)](https://xgboost.readthedocs.io/)
 [![LightGBM](https://img.shields.io/badge/LightGBM-4.3%2B-green.svg)](https://lightgbm.readthedocs.io/)
+
+> **Live Web Application**: **[https://flipkartt.streamlit.app/](https://flipkartt.streamlit.app/)** — interactive single-ticket CSAT & local TreeSHAP triage, batch CSV scoring, interactive EDA explorer, and model benchmarks.
 
 Production-grade exploratory data analysis, statistical hypothesis validation, negation-aware NLP preprocessing, zero-leakage feature engineering, multi-class CSAT classification (`1–5`), and native TreeSHAP explainability for Flipkart customer support interactions (`85,907` interactions, `20` raw attributes).
 
@@ -51,9 +54,12 @@ Production-grade exploratory data analysis, statistical hypothesis validation, n
 
 ```text
 flipkart/
-├── app.py                            # Production Streamlit Web Application (Live Predictor, Batch Triage, EDA, TreeSHAP)
-├── .streamlit/config.toml            # Streamlit server & theme configuration
-├── Flipkart_CSAT_ML_Capstone.ipynb   # Complete executed ML capstone notebook (17 EDA charts + 4 ML families + TreeSHAP)
+├── app.py                                   # Production Streamlit Web App (https://flipkartt.streamlit.app/)
+├── .streamlit/config.toml                   # Streamlit server & theme configuration
+├── Flipkart_CSAT_Project_Presentation.pptx  # Complete 14-slide executive presentation with embedded graphs & speaker notes
+├── Sample_EDA_Submission_Template.ipynb     # Completed & executed EDA submission (20 UBM charts + business solutions)
+├── Sample_ML_Submission_Template.ipynb      # Completed & executed ML submission (17 EDA charts + 4 ML families + TreeSHAP)
+├── Flipkart_CSAT_ML_Capstone.ipynb          # Complete standalone executed ML capstone notebook
 ├── Customer_support_data.csv         # Raw dataset (85,907 rows x 20 columns)
 ├── src/
 │   ├── config.py                     # Paths, schemas, and domain constants
@@ -70,6 +76,7 @@ flipkart/
 │   ├── flipkart_csat_pipeline.joblib # Serialized production pipeline
 │   └── model_metadata.json           # Experiment metadata & test metrics
 ├── reports/
+│   ├── figures/                      # 10 high-resolution PNG graphs used in the presentation deck
 │   ├── model_benchmark.csv           # Full model comparison metrics
 │   ├── bootstrap_ci.csv              # 95% bootstrap CIs
 │   ├── slice_analysis.csv            # Slice performance across channel, tenure, category

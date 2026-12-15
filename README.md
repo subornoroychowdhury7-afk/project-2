@@ -51,6 +51,8 @@ Production-grade exploratory data analysis, statistical hypothesis validation, n
 
 ```text
 flipkart/
+├── app.py                            # Production Streamlit Web Application (Live Predictor, Batch Triage, EDA, TreeSHAP)
+├── .streamlit/config.toml            # Streamlit server & theme configuration
 ├── Flipkart_CSAT_ML_Capstone.ipynb   # Complete executed ML capstone notebook (17 EDA charts + 4 ML families + TreeSHAP)
 ├── Customer_support_data.csv         # Raw dataset (85,907 rows x 20 columns)
 ├── src/
@@ -94,4 +96,12 @@ python -m src.modeling
 
 # 4. Run batch inference on new support tickets
 python -m src.predict --input Customer_support_data.csv --output predictions.csv
+
+# 5. Launch the interactive Streamlit deployment app
+streamlit run app.py
 ```
+
+### Deploy on Streamlit Community Cloud
+1. Go to [share.streamlit.io](https://share.streamlit.io/) and connect repository `subornoroychowdhury7-afk/project-2`.
+2. Set **Branch** to `main` and **Main file path** to `app.py`.
+3. Click **Deploy** — `requirements.txt`, `models/flipkart_csat_pipeline.joblib`, `reports/*.csv`, and `.streamlit/config.toml` are already bundled cleanly.

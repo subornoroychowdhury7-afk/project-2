@@ -1,0 +1,9 @@
+[project]
+name = "flipkart-csat-ml"
+version = "1.0.0"
+description = "End-to-end Customer Service Satisfaction (CSAT) Classification & Explainability Pipeline for Flipkart Support Data"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

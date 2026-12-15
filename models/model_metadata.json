@@ -1,0 +1,37 @@
+{
+  "best_model_name": "XGBoost (Tuned + Sqrt-Balanced)",
+  "best_lgb_cv_params": {
+    "subsample": 0.8,
+    "reg_lambda": 0.5,
+    "reg_alpha": 0.5,
+    "num_leaves": 47,
+    "n_estimators": 200,
+    "min_child_samples": 25,
+    "learning_rate": 0.08,
+    "colsample_bytree": 0.8
+  },
+  "best_lgb_cv_score_f1_weighted": 0.4090215862678767,
+  "train_rows": 68725,
+  "test_rows": 17182,
+  "n_features": 2583,
+  "test_metrics": {
+    "accuracy": 0.7180188569433128,
+    "balanced_accuracy": 0.2897667483363306,
+    "macro_f1": 0.27113626388615636,
+    "weighted_f1": 0.6467899023307848,
+    "macro_precision": 0.30206366474214175,
+    "macro_recall": 0.2897667483363306,
+    "quadratic_kappa": 0.4379785680335049,
+    "mae_csat": 0.6673844721219881,
+    "dissat_f1": 0.5083189902467011,
+    "dissat_recall": 0.4409422694094227,
+    "dissat_precision": 0.6,
+    "log_loss": 0.927771760596326,
+    "macro_roc_auc_ovr": 0.6943550383152749,
+    "dissat_roc_auc": 0.8105372509692206,
+    "dissat_pr_auc": 0.5735967689172545,
+    "model": "XGBoost (Tuned + Sqrt-Balanced)",
+    "stage": "Boosting-XGB",
+    "train_sec": 56.22
+  }
+}

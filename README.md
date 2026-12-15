@@ -1,0 +1,97 @@
+# Flipkart Customer Service Satisfaction (CSAT) — End-to-End ML & NLP Pipeline
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.5%2B-orange.svg)](https://scikit-learn.org/)
+[![XGBoost](https://img.shields.io/badge/XGBoost-2.1%2B-red.svg)](https://xgboost.readthedocs.io/)
+[![LightGBM](https://img.shields.io/badge/LightGBM-4.3%2B-green.svg)](https://lightgbm.readthedocs.io/)
+
+Production-grade exploratory data analysis, statistical hypothesis validation, negation-aware NLP preprocessing, zero-leakage feature engineering, multi-class CSAT classification (`1–5`), and native TreeSHAP explainability for Flipkart customer support interactions (`85,907` interactions, `20` raw attributes).
+
+---
+
+## Key Business & Engineering Discoveries
+
+1. **Forensic Timestamp & Data-Quality Repair**:
+   - **Mixed Order Date Formatting (`order_date_time`)**: Detected and repaired **58** rows formatted as `MM/DD/YYYY` instead of `DD/MM/YYYY` (which falsely placed order timestamps after the issue report).
+   - **Midnight Logging Artifact (`issue_responded`)**: Isolated **3,442** records (`4.01%`) ending in `00:00`—concentrated on **August 28, 2023 (97.86% of that day's 3,452 tickets)**—which produced **3,128** artificial negative response durations down to `-1,437` minutes. Negative durations were masked to `NaN` with explicit missingness/artifact flags preserved.
+   - **Structural Co-Missingness**: Preserved informative missingness indicators (`has_customer_remarks`, `has_order_id`, `has_order_metadata`, `has_connected_handling_time`) rather than discarding ~80% of records or imputing 99.72% missing `connected_handling_time`.
+2. **High-Impact Operational Drivers (Validated at $p < 10^{-38}$)**:
+   - **Response Time SLA Cliff**: `<=5 min` response averages **4.48 CSAT (7.89% CSAT=1)** vs `>4 hours` at **3.71 CSAT (25.23% CSAT=1)** (Mann–Whitney $U$, $p < 10^{-300}$, Spearman $\rho = -0.1854$).
+   - **Channel Gap**: `Email` averages **3.90 CSAT (21.04% CSAT=1)** vs `Inbound` (**4.25**) and `Outcall` (**4.27**), collapsing to **3.10 CSAT** on `Email + Product Queries` ($\chi^2 = 199.91, p = 6.67 \times 10^{-39}$).
+   - **Workforce & Product Friction**: `On Job Training` agents (**4.145**) trail `61–90` day peers (**4.347**, Kruskal–Wallis $H = 223.46, p = 3.38 \times 10^{-47}$). `Technician Visit` (**3.49**), `Seller Cancelled Order` (**3.58**), `Mobile` (**3.65**), `Furniture` (**3.62**), and items `> INR 15,000` (**3.42**, 60.62% sat) drive acute dissatisfaction.
+3. **Negation-Aware NLP & Zero-Leakage Encoding**:
+   - Contraction expansion, typo/slang rephrasing, morphological normalization, negation-preserving stopword filtering (retaining `"not"`, `"no"`, `"never"`—top term in `CSAT=1`!), negation-adjusted lexical polarity (`Spearman rho = +0.4807`), and `2,500`-feature unigram+bigram TF-IDF.
+   - **Out-of-Fold Smoothed Bayesian Target Encoding** (`Sub-category`, `Agent_name`, `Supervisor`, `Customer_City`) computed strictly inside training folds.
+
+---
+
+## Model Benchmark Summary (Held-Out Stratified Test Set, `n = 17,182`)
+
+| Model | Accuracy | Balanced Acc | Macro-F1 | Weighted-F1 | Quadratic Kappa | Dissat ROC-AUC (`<=3`) | Dissat PR-AUC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Naive Majority Baseline | 0.6940 | 0.2000 | 0.1639 | 0.5686 | 0.0000 | 0.5000 | 0.1754 |
+| Logistic Regression (Default) | 0.7272 | 0.2671 | 0.2602 | 0.6422 | 0.3796 | 0.8049 | 0.5559 |
+| Logistic Regression (Balanced Weights) | 0.4195 | 0.3241 | 0.2751 | 0.4983 | 0.3675 | 0.8033 | 0.5571 |
+| Random Forest (Balanced Subsample) | 0.5178 | 0.3269 | **0.2968** | 0.5622 | 0.3898 | 0.7988 | 0.5387 |
+| LightGBM (Unweighted Baseline) | **0.7292** | 0.2738 | 0.2676 | 0.6473 | 0.4080 | 0.8098 | **0.5736** |
+| LightGBM (CV Tuned + Sqrt-Balanced) | 0.7115 | 0.2882 | 0.2790 | **0.6482** | 0.4278 | 0.8015 | 0.5627 |
+| **XGBoost (Tuned + Sqrt-Balanced) — Champion** | 0.7180 | 0.2898 | 0.2711 | 0.6468 | **0.4380** | **0.8105** | **0.5736** |
+| LightGBM (Pre-Survey Operational-Only Ablation) | 0.6745 | 0.2505 | 0.2340 | 0.6068 | 0.2479 | 0.7270 | 0.3760 |
+| LightGBM (Temporal Holdout: Aug 25–31) | 0.7142 | 0.2813 | 0.2825 | 0.6571 | 0.4079 | 0.7837 | 0.5167 |
+
+**Champion 95% Bootstrap CIs**: Accuracy `[0.7108, 0.7249]`, QWK `[0.4193, 0.4557]`, Dissatisfaction ROC-AUC `[0.8018, 0.8192]`.
+
+> **Note**: `Flipkart_CSAT_ML_Capstone.ipynb` is fully self-contained (for standalone Colab execution) and records closely aligned executed metrics (`0.7161` Accuracy, `0.4271` QWK, `0.8091` Dissat ROC-AUC, `0.5709` PR-AUC).
+
+**Top 5 Native TreeSHAP Global Drivers**: `lex_polarity_score` (`0.1206`), `response_time_minutes` (`0.1043`), `Sub-category_te_mean` (`0.0652`), `Sub-category_te_sat` (`0.0620`), `Agent_name_te_mean` (`0.0548`).
+
+---
+
+## Repository Structure
+
+```text
+flipkart/
+├── Flipkart_CSAT_ML_Capstone.ipynb   # Complete executed ML capstone notebook (17 EDA charts + 4 ML families + TreeSHAP)
+├── Customer_support_data.csv         # Raw dataset (85,907 rows x 20 columns)
+├── src/
+│   ├── config.py                     # Paths, schemas, and domain constants
+│   ├── data_cleaning.py              # Mixed-date repair, midnight artifact isolation, missingness flags
+│   ├── text_preprocessing.py         # 10-step negation-aware NLP pipeline & lexical signals
+│   ├── feature_engineering.py        # OutOfFoldBayesianEncoder + FlipkartFeatureEngineer
+│   ├── wrappers.py                   # 1-5 label wrapper for pickled sklearn Pipelines
+│   ├── evaluate.py                   # Multiclass + risk metrics, bootstrap CIs, slice checks, TreeSHAP
+│   ├── modeling.py                   # Training, CV tuning, imbalance & operational ablations
+│   └── predict.py                    # Production CLI & CSATPredictor inference API
+├── tests/
+│   └── test_pipeline.py              # Unit & integration tests (cleaning, NLP, unseen data, joblib inference)
+├── models/
+│   ├── flipkart_csat_pipeline.joblib # Serialized production pipeline
+│   └── model_metadata.json           # Experiment metadata & test metrics
+├── reports/
+│   ├── model_benchmark.csv           # Full model comparison metrics
+│   ├── bootstrap_ci.csv              # 95% bootstrap CIs
+│   ├── slice_analysis.csv            # Slice performance across channel, tenure, category
+│   └── treeshap_top40.csv            # Top 40 global & class-specific TreeSHAP features
+├── docs/
+│   └── Video_Presentation_Script.md  # 8-minute executive walkthrough script for presentation rubric
+├── pyproject.toml
+└── requirements.txt
+```
+
+---
+
+## Quickstart
+
+```bash
+# 1. Install dependencies (inside a virtual environment)
+pip install -r requirements.txt
+
+# 2. Run automated unit & integration tests
+pytest -v
+
+# 3. Retrain & benchmark all models, saving pipeline and reports
+python -m src.modeling
+
+# 4. Run batch inference on new support tickets
+python -m src.predict --input Customer_support_data.csv --output predictions.csv
+```

@@ -1,0 +1,28 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter / IPython
+.ipynb_checkpoints/
+*_tmp.ipynb
+
+# OS / Office lock files
+.DS_Store
+Thumbs.db
+~$*
+
+# Temporary / cache artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+logs/
+*.log
+
+# Large intermediate scratch files (keep trained artifacts if small, or track intentionally)
+scratch/

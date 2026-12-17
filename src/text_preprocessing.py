@@ -213,9 +213,10 @@ _MULTISPACE_RE = re.compile(r"\s+")
 
 
 def expand_contractions(text: str) -> str:
-    """Step 1: Expand English contractions while preserving negation words."""
+    """Step 1: Normalize curly apostrophes & expand English contractions preserving negation."""
+    normalized = text.replace("\u2019", "'").replace("\u2018", "'")
     return _CONTRACTION_RE.sub(
-        lambda m: CONTRACTIONS.get(m.group(0).lower(), m.group(0)), text
+        lambda m: CONTRACTIONS.get(m.group(0).lower(), m.group(0)), normalized
     )
 
 
@@ -225,12 +226,12 @@ def lowercase_text(text: str) -> str:
 
 
 def remove_punctuation(text: str) -> str:
-    """Step 3: Strip punctuation characters."""
+    """Step 4: Strip punctuation characters."""
     return _PUNCT_RE.sub(" ", text)
 
 
 def remove_urls_and_digit_words(text: str) -> str:
-    """Step 4: Remove URLs and tokens containing digits."""
+    """Step 3: Remove URLs and tokens containing digits before punctuation stripping."""
     no_url = _URL_RE.sub(" ", text)
     return _DIGIT_WORD_RE.sub(" ", no_url)
 

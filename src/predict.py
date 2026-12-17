@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict, Iterable, Tuple, Union
+from typing import Any, Dict, Tuple, Union
 
 import joblib
 import numpy as np
@@ -41,12 +41,13 @@ class CSATPredictor:
     def _validate_and_prepare(df: pd.DataFrame) -> pd.DataFrame:
         if not isinstance(df, pd.DataFrame) or df.empty:
             raise ValueError("Input must be a non-empty pandas DataFrame.")
-        missing = [c for c in REQUIRED_INFERENCE_COLUMNS if c not in df.columns]
+        prepared = df.rename(columns=lambda c: str(c).lstrip("\ufeff").strip())
+        missing = [c for c in REQUIRED_INFERENCE_COLUMNS if c not in prepared.columns]
         if missing:
             raise ValueError(
                 "Missing required operational feature column(s): " + ", ".join(missing)
             )
-        return df.drop(columns=[TARGET_COL], errors="ignore")
+        return prepared.drop(columns=[TARGET_COL], errors="ignore")
 
     def predict_df(self, df: pd.DataFrame) -> pd.DataFrame:
         """Predict CSAT score (1-5), dissatisfaction probability (CSAT<=3), and action tier."""
@@ -61,6 +62,7 @@ class CSATPredictor:
             preds = np.asarray(self.pipeline.predict(features), dtype=int)
         p_dissat = probs[:, :3].sum(axis=1)
         p_severe = probs[:, :2].sum(axis=1)
+        expected_csat = probs @ np.arange(1, 6, dtype=np.float64)
 
         risk_tier = np.where(
             p_dissat >= 0.60,
@@ -71,6 +73,7 @@ class CSATPredictor:
         out = pd.DataFrame(
             {
                 "predicted_csat": preds.astype(int),
+                "expected_csat": expected_csat.round(3),
                 "prob_csat_1": probs[:, 0].round(4),
                 "prob_csat_2": probs[:, 1].round(4),
                 "prob_csat_3": probs[:, 2].round(4),

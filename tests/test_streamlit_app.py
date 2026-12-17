@@ -38,6 +38,14 @@ def test_streamlit_app_renders_all_tabs_without_errors() -> None:
     angry_btn.click().run()
     assert at.session_state["w_channel"] == "Email"
     assert any("1 / 5" in m.value for m in at.markdown)
+    assert any("E[CSAT]" in m.value for m in at.markdown)
+
+    # Switch Category selectbox directly and verify Sub-category updates without error
+    cat_sb = [sb for sb in at.selectbox if sb.label == "Category"][0]
+    cat_sb.select("Returns").run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["w_category"] == "Returns"
 
     # Toggle Dark mode button and verify clean rerun
     dark_btn = [b for b in at.button if "Dark" in b.label][0]

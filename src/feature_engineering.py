@@ -12,6 +12,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+from sklearn.utils.validation import check_is_fitted
 
 from src.config import (
     HIGH_CARDINALITY_NOMINALS,
@@ -47,10 +48,48 @@ class OutOfFoldBayesianEncoder(BaseEstimator, TransformerMixin):
         self.random_state = random_state
         self.sat_threshold = sat_threshold
 
+    @staticmethod
+    def _normalize_key_series(series: pd.Series) -> pd.Series:
+        """Normalize categorical keys consistently across fit, OOF, and inference."""
+        return (
+            series.astype("string")
+            .fillna("Missing")
+            .str.strip()
+            .replace(
+                {
+                    "": "Missing",
+                    "nan": "Missing",
+                    "NaN": "Missing",
+                    "None": "Missing",
+                    "none": "Missing",
+                    "NA": "Missing",
+                    "N/A": "Missing",
+                    "NULL": "Missing",
+                    "null": "Missing",
+                }
+            )
+            .astype(str)
+        )
+
+    def _validate_columns(self, X: pd.DataFrame) -> None:
+        missing = [c for c in self.cols if c not in X.columns]
+        if missing:
+            raise ValueError(
+                f"OutOfFoldBayesianEncoder missing required column(s): {missing}"
+            )
+
     def fit(self, X: pd.DataFrame, y: Optional[pd.Series] = None) -> "OutOfFoldBayesianEncoder":
         if y is None:
             raise ValueError("Target y is required to fit OutOfFoldBayesianEncoder.")
+        if len(X) == 0:
+            raise ValueError("Input X must be non-empty when fitting OutOfFoldBayesianEncoder.")
         y_arr = np.asarray(y, dtype=np.float64)
+        if len(X) != len(y_arr):
+            raise ValueError(
+                f"X and y length mismatch: len(X)={len(X)} vs len(y)={len(y_arr)}."
+            )
+        self._validate_columns(X)
+
         # Support 1-5 CSAT scale cleanly without failing when class 5 is absent in a fold/subset;
         # only shift threshold to 3.0 if target is explicitly 0-indexed (contains 0).
         sat_cutoff = float(self.sat_threshold - 1.0) if np.any(y_arr == 0) else float(self.sat_threshold)
@@ -65,7 +104,7 @@ class OutOfFoldBayesianEncoder(BaseEstimator, TransformerMixin):
         self.freq_maps_: Dict[str, Dict[str, float]] = {}
 
         for col in self.cols:
-            s = X[col].astype(str)
+            s = self._normalize_key_series(X[col])
             stats = (
                 pd.DataFrame({"key": s, "y": y_arr, "sat": y_sat})
                 .groupby("key", sort=False)
@@ -96,22 +135,22 @@ class OutOfFoldBayesianEncoder(BaseEstimator, TransformerMixin):
         )
 
         for col in self.cols:
-            s = X[col].astype(str)
+            s = self._normalize_key_series(X[col])
             oof_mean = np.full(len(X), self.global_mean_, dtype=np.float32)
             oof_sat = np.full(len(X), self.global_sat_, dtype=np.float32)
 
-            for tr_idx, val_idx in skf.split(X, y_strat):
+            for tr_idx, val_idx in skf.split(np.zeros(len(X)), y_strat):
                 tr_df = pd.DataFrame(
-                    {"key": s.iloc[tr_idx], "y": y_arr[tr_idx], "sat": y_sat[tr_idx]}
+                    {"key": s.iloc[tr_idx].to_numpy(), "y": y_arr[tr_idx], "sat": y_sat[tr_idx]}
                 )
                 stats = tr_df.groupby("key", sort=False).agg(
                     cnt=("y", "count"), mean_y=("y", "mean"), mean_sat=("sat", "mean")
                 )
                 w = stats["cnt"] / (stats["cnt"] + self.smoothing)
-                m_map = (w * stats["mean_y"] + (1.0 - w) * float(y_arr[tr_idx].mean())).to_dict()
-                s_map = (w * stats["mean_sat"] + (1.0 - w) * float(y_sat[tr_idx].mean())).to_dict()
                 tr_prior_m = float(y_arr[tr_idx].mean())
                 tr_prior_s = float(y_sat[tr_idx].mean())
+                m_map = (w * stats["mean_y"] + (1.0 - w) * tr_prior_m).to_dict()
+                s_map = (w * stats["mean_sat"] + (1.0 - w) * tr_prior_s).to_dict()
 
                 val_keys = s.iloc[val_idx]
                 oof_mean[val_idx] = val_keys.map(m_map).fillna(tr_prior_m).to_numpy()
@@ -125,9 +164,13 @@ class OutOfFoldBayesianEncoder(BaseEstimator, TransformerMixin):
         return out
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        check_is_fitted(
+            self, ["mean_maps_", "sat_maps_", "freq_maps_", "global_mean_", "global_sat_"]
+        )
+        self._validate_columns(X)
         out = pd.DataFrame(index=X.index)
         for col in self.cols:
-            s = X[col].astype(str)
+            s = self._normalize_key_series(X[col])
             out[f"{col}_te_mean"] = (
                 s.map(self.mean_maps_[col]).fillna(self.global_mean_).astype(np.float32)
             )
@@ -194,16 +237,25 @@ class FlipkartFeatureEngineer(BaseEstimator, TransformerMixin):
         max_tfidf_features: int = 2500,
         tfidf_min_df: int = 5,
         te_smoothing: float = 25.0,
+        te_n_splits: int = 5,
+        random_state: int = RANDOM_STATE,
     ) -> None:
         self.include_text = include_text
         self.max_tfidf_features = max_tfidf_features
         self.tfidf_min_df = tfidf_min_df
         self.te_smoothing = te_smoothing
+        self.te_n_splits = te_n_splits
+        self.random_state = random_state
 
     def _prepare_clean(self, X: pd.DataFrame) -> pd.DataFrame:
-        cleaned = clean_base_dataframe(X)
+        # Reset temporary index so duplicate/misaligned caller indices never raise InvalidIndexError,
+        # and drop any pre-existing derived text columns to guarantee no duplicate column names.
+        cleaned = clean_base_dataframe(X).reset_index(drop=True)
         if self.include_text:
-            text_meta = extract_text_meta_features(cleaned["Customer Remarks"])
+            text_meta = extract_text_meta_features(cleaned["Customer Remarks"]).reset_index(drop=True)
+            overlap = [c for c in text_meta.columns if c in cleaned.columns]
+            if overlap:
+                cleaned = cleaned.drop(columns=overlap)
             cleaned = pd.concat([cleaned, text_meta], axis=1)
         return cleaned
 
@@ -217,7 +269,9 @@ class FlipkartFeatureEngineer(BaseEstimator, TransformerMixin):
         if self.include_text:
             num_cols.extend(self.TEXT_META_COLS)
 
-        num_df = pd.concat([cleaned[num_cols], te_df], axis=1)
+        base_num = cleaned[num_cols].reset_index(drop=True)
+        te_clean = te_df.reset_index(drop=True)
+        num_df = pd.concat([base_num, te_clean], axis=1)
         # Add missingness flags for imputed continuous features
         num_df["item_price_was_missing"] = cleaned["Item_price"].isna().astype(np.int8)
         num_df["response_time_was_missing"] = cleaned["response_time_minutes"].isna().astype(np.int8)
@@ -299,6 +353,8 @@ class FlipkartFeatureEngineer(BaseEstimator, TransformerMixin):
         self.target_encoder_ = OutOfFoldBayesianEncoder(
             cols=HIGH_CARDINALITY_NOMINALS,
             smoothing=self.te_smoothing,
+            n_splits=getattr(self, "te_n_splits", 5),
+            random_state=getattr(self, "random_state", RANDOM_STATE),
         )
         te_df = self.target_encoder_.fit_transform(cleaned, y)
         dense_arr, dense_names = self._assemble_dense_matrix(cleaned, te_df, fit=True)
@@ -322,6 +378,10 @@ class FlipkartFeatureEngineer(BaseEstimator, TransformerMixin):
         return sparse.csr_matrix(dense_arr)
 
     def transform(self, X: pd.DataFrame) -> sparse.csr_matrix:
+        check_is_fitted(
+            self,
+            ["target_encoder_", "num_imputer_", "num_scaler_", "ohe_", "feature_names_"],
+        )
         cleaned = self._prepare_clean(X)
         te_df = self.target_encoder_.transform(cleaned)
         dense_arr, _ = self._assemble_dense_matrix(cleaned, te_df, fit=False)
@@ -334,4 +394,5 @@ class FlipkartFeatureEngineer(BaseEstimator, TransformerMixin):
 
     def get_feature_names_out(self) -> List[str]:
         """Return ordered feature names matching transformed matrix columns."""
+        check_is_fitted(self, ["feature_names_"])
         return list(self.feature_names_)

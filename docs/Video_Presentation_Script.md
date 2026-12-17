@@ -27,20 +27,20 @@ Aligned to the project rubric (**Video Presentation: 20%** + **Fluency & Clarity
 - **NLP Signal (Chart 14)**: Unhappy remarks are **2.3x longer** (`75.7` vs `32.6` chars), and **`"not"`** is the #1 word in `CSAT=1` (**2,194** hits).
 
 ## 4:30 – 6:15 | Feature Engineering, Imbalance Strategy & Model Benchmarking
-- **Zero-Leakage Pipeline**: Stratified 80/20 split *before* fitting `1st–99th` Winsorization, `log1p` transforms, `StandardScaler`, `OrdinalEncoder`, `OneHotEncoder`, **Out-of-Fold Smoothed Bayesian Target Encoding**, and negation-aware 10-step NLP + 2,500-dim TF-IDF (`2,583` features total; all VIF $\le 2.22$).
-- **Imbalance Handling**: Benchmarked `Unweighted` vs `Sqrt-Balanced` vs `Full Balanced` weights. `Sqrt-Balanced` lifts minority recognition without ruining majority calibration.
+- **Zero-Leakage Pipeline**: Stratified 80/20 split *before* fitting `1st–99th` Winsorization, `log1p` transforms, `StandardScaler`, `OrdinalEncoder`, `OneHotEncoder`, **Out-of-Fold Smoothed Bayesian Target Encoding**, and negation-aware NLP + 2,500-dim TF-IDF (`2,583` features total; all VIF $\le 2.22$).
+- **Calibration & Imbalance Strategy**: Benchmarked `Unweighted` vs `Sqrt-Balanced` vs `Full Balanced` weights, then resolved `Sqrt-Balanced` probability drift (`LogLoss 0.9273`, `Brier 0.1256`) using **3-fold OOF Multinomial Logistic Matrix Calibration** + OOF ordinal prior scaling ($\alpha = 0.35$).
 - **Four Model Families + Ablations**:
   - Naive Majority (`69.40%` Acc, `0.000` QWK, `0.500` AUC)
-  - Logistic Regression (`72.72%` Acc, `0.380` QWK, `0.805` AUC)
-  - Random Forest Tuned (`51.78%` Acc, `0.297` Macro-F1, `0.390` QWK, `0.799` AUC)
-  - LightGBM CV-Tuned (`71.15%` Acc, `0.428` QWK, `0.802` AUC)
-  - **Champion: XGBoost (Tuned + Sqrt-Balanced)** — **71.80% Acc**, **0.4380 Quadratic Weighted Kappa**, **0.8105 Dissatisfaction ROC-AUC**, **0.5736 PR-AUC (3.27x baseline)**.
+  - Logistic Regression (`72.91%` Acc, `0.393` QWK, `0.8087` AUC, `0.8298` LogLoss)
+  - Random Forest Tuned (`50.86%` Acc, `0.2948` Macro-F1, `0.3945` QWK, `0.7988` AUC)
+  - LightGBM CV-Tuned (`70.89%` Acc, `0.4269` QWK, `0.8053` AUC)
+  - **Champion: XGBoost (Tuned + Matrix Calibrated)** — **72.27% Acc**, **0.4253 Quadratic Weighted Kappa**, **0.8117 Dissatisfaction ROC-AUC**, **0.5746 PR-AUC (3.28x baseline)**, **0.8242 LogLoss**, **0.1072 Dissat Brier**.
   - **Operational-Only Pre-Survey Ablation**: Achieves **0.7270 Dissat ROC-AUC** before any customer remark is even written.
-  - **Temporal Holdout (Aug 25–31)**: Validates generalization (`0.7837` Dissat ROC-AUC).
+  - **Temporal Holdout (Aug 25–31)**: Validates generalization (`0.7858` Dissat ROC-AUC, `0.4115` QWK).
 
 ## 6:15 – 7:30 | Native TreeSHAP Explainability & Live Deployment Demo
-- **Show Top TreeSHAP Chart**: `lex_polarity_score` (`0.1206`), `response_time_minutes` (`0.1043`), `Sub-category` encodings (`0.0652`), `Agent_name` encodings (`0.0548`), `remarks_char_len` (`0.0545`), plus `tfidf_very`, `tfidf_good`, `tfidf_not`.
-- **Show Live Code & Tests**: Walk through `pytest -v` (4/4 passing), `models/flipkart_csat_pipeline.joblib`, and `CSATPredictor` flagging a delayed `Email` `Mobile` cancellation as `HIGH_RISK_ESCALATE` while passing happy fast-response interactions cleanly.
+- **Show Top TreeSHAP Chart**: `lex_polarity_score` (`0.1261`), `response_time_minutes` (`0.1128`), `Sub-category` encodings (`0.0671`/`0.0656`), `Agent_name` encodings (`0.0580`), `remarks_char_len` (`0.0492`), plus `tfidf_very`, `tfidf_good`, `tfidf_not`.
+- **Show Live Code & Tests**: Walk through `pytest -v` (**8/8 passing**, including Streamlit `AppTest`), `models/flipkart_csat_pipeline.joblib`, and `CSATPredictor` (with `expected_csat` + calibrated `P(CSAT <= 3)`) flagging a delayed `Email` `Mobile` cancellation as `HIGH_RISK_ESCALATE` while passing happy fast-response interactions cleanly.
 
 ## 7:30 – 8:15 | Business Recommendations & Conclusion
 1. Enforce a **15-minute SLA breach alert** and convert urgent `Email` `Product Queries` into interactive voice callbacks.

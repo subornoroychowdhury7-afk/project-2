@@ -81,18 +81,19 @@ def bootstrap_confidence_intervals(
     n_bootstrap: int = 500,
     seed: int = RANDOM_STATE,
 ) -> pd.DataFrame:
-    """Compute 95% bootstrap confidence intervals for key evaluation metrics."""
+    """Compute 95% stratified bootstrap confidence intervals for key evaluation metrics."""
     rng = np.random.default_rng(seed)
-    n = len(y_true)
     y_true = np.asarray(y_true, dtype=int)
     y_pred = np.asarray(y_pred, dtype=int)
+    class_indices = [np.flatnonzero(y_true == cls) for cls in CSAT_CLASSES]
+    class_indices = [idxs for idxs in class_indices if len(idxs) > 0]
 
     records: List[Dict[str, float]] = []
     for _ in range(n_bootstrap):
-        idx = rng.integers(0, n, size=n)
+        idx = np.concatenate([rng.choice(idxs, size=len(idxs), replace=True) for idxs in class_indices])
         yt = y_true[idx]
         yp = y_pred[idx]
-        row = {
+        row: Dict[str, float] = {
             "accuracy": accuracy_score(yt, yp),
             "balanced_accuracy": balanced_accuracy_score(yt, yp),
             "macro_f1": f1_score(yt, yp, average="macro", zero_division=0),
@@ -100,8 +101,12 @@ def bootstrap_confidence_intervals(
             "quadratic_kappa": cohen_kappa_score(yt, yp, weights="quadratic"),
         }
         if y_proba is not None:
-            p_dissat = y_proba[idx, :3].sum(axis=1)
-            row["dissat_roc_auc"] = roc_auc_score((yt <= 3).astype(int), p_dissat)
+            yt_dissat = (yt <= 3).astype(int)
+            if len(np.unique(yt_dissat)) == 2:
+                p_dissat = y_proba[idx, :3].sum(axis=1)
+                row["dissat_roc_auc"] = roc_auc_score(yt_dissat, p_dissat)
+            else:
+                row["dissat_roc_auc"] = float("nan")
         records.append(row)
 
     boot_df = pd.DataFrame(records)
@@ -165,9 +170,9 @@ def compute_native_treeshap_importance(
 ) -> pd.DataFrame:
     """Compute exact native TreeSHAP attributions for LightGBM or XGBoost without external `shap`.
 
-    For multiclass LightGBM (`pred_contrib=True`), shape is (n_samples, n_classes * (n_features + 1)).
-    For multiclass XGBoost (`pred_contribs=True`), shape is (n_samples, n_classes, n_features + 1).
-    We average `|SHAP|` across all samples and all 5 classes, preserving per-class mean |SHAP|.
+    Handles both dense arrays and LightGBM sparse list/object-array `pred_contrib=True` outputs
+    as well as XGBoost `(n_samples, n_classes, n_features + 1)` arrays.
+    Averages `|SHAP|` across all samples and all 5 classes, preserving per-class mean |SHAP|.
     """
     n_features = len(feature_names)
     model_name = type(model).__name__

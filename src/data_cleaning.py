@@ -48,8 +48,26 @@ def load_raw_data(
 
 
 def _parse_datetime_series(series: pd.Series, dayfirst: bool = True) -> pd.Series:
-    """Parse datetime series safely across pandas 2.x and 3.x."""
-    return pd.to_datetime(series, dayfirst=dayfirst, errors="coerce")
+    """Parse datetime series safely across pandas 2.x/3.x and mixed ISO/DD-MM inputs."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    s = series.astype("string")
+    if dayfirst:
+        iso_mask = s.str.match(r"^\s*\d{4}-\d{2}-\d{2}", na=False)
+        if iso_mask.any():
+            parsed = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+            parsed.loc[iso_mask] = pd.to_datetime(s.loc[iso_mask], format="mixed", dayfirst=False, errors="coerce")
+            non_iso = ~iso_mask
+            if non_iso.any():
+                parsed.loc[non_iso] = pd.to_datetime(s.loc[non_iso], dayfirst=True, errors="coerce")
+            return parsed
+    return pd.to_datetime(s, dayfirst=dayfirst, errors="coerce")
+
+
+def _nonempty_string_mask(series: pd.Series) -> pd.Series:
+    """Return boolean mask identifying non-null, non-whitespace strings."""
+    cleaned = series.astype("string").str.strip()
+    return cleaned.notna() & (cleaned != "") & (~cleaned.str.lower().isin({"nan", "none", "null"}))
 
 
 def repair_and_extract_datetimes(df: pd.DataFrame) -> pd.DataFrame:
@@ -86,7 +104,7 @@ def repair_and_extract_datetimes(df: pd.DataFrame) -> pd.DataFrame:
     )
     ord_dt = _parse_datetime_series(ord_raw, dayfirst=True)
     future_ord_mask = ord_dt.notna() & rep_dt.notna() & (ord_dt > rep_dt)
-    if future_ord_mask.any():
+    if future_ord_mask.any() and "order_date_time" in out.columns:
         reparsed_mmdd = _parse_datetime_series(
             out.loc[future_ord_mask, "order_date_time"], dayfirst=False
         )
@@ -161,9 +179,9 @@ def clean_base_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         else pd.Series(np.nan, index=out.index, dtype="float64")
     )
 
-    out["has_customer_remarks"] = remarks_s.notna().astype(np.int8)
-    out["has_order_id"] = order_id_s.notna().astype(np.int8)
-    out["has_order_metadata"] = order_dt_s.notna().astype(np.int8)
+    out["has_customer_remarks"] = _nonempty_string_mask(remarks_s).astype(np.int8)
+    out["has_order_id"] = _nonempty_string_mask(order_id_s).astype(np.int8)
+    out["has_order_metadata"] = _nonempty_string_mask(order_dt_s).astype(np.int8)
     out["has_connected_handling_time"] = handle_s.notna().astype(np.int8)
     if "Customer Remarks" not in out.columns:
         out["Customer Remarks"] = remarks_s
@@ -182,6 +200,20 @@ def clean_base_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         "Tenure Bucket",
         "Agent Shift",
     ]
+    null_tokens = {
+        "": "Missing",
+        "nan": "Missing",
+        "NaN": "Missing",
+        "None": "Missing",
+        "none": "Missing",
+        "NA": "Missing",
+        "na": "Missing",
+        "N/A": "Missing",
+        "n/a": "Missing",
+        "NULL": "Missing",
+        "null": "Missing",
+        "missing": "Missing",
+    }
     for col in str_cols:
         if col in out.columns:
             out[col] = (
@@ -189,7 +221,7 @@ def clean_base_dataframe(df: pd.DataFrame) -> pd.DataFrame:
                 .astype("string")
                 .fillna("Missing")
                 .str.strip()
-                .replace({"": "Missing", "nan": "Missing", "None": "Missing", "NA": "Missing", "N/A": "Missing"})
+                .replace(null_tokens)
                 .astype(str)
             )
         else:

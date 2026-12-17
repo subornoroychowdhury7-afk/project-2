@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import LogisticRegression
 
 from src.config import MODELS_DIR
 from src.data_cleaning import clean_base_dataframe, repair_and_extract_datetimes
+from src.evaluate import bootstrap_confidence_intervals
 from src.feature_engineering import FlipkartFeatureEngineer, OutOfFoldBayesianEncoder
 from src.predict import CSATPredictor
 from src.text_preprocessing import extract_text_meta_features, normalize_token, preprocess_remark
@@ -179,6 +183,13 @@ def test_negation_aware_text_preprocessing() -> None:
     assert len(nan_meta) == 2
     assert (nan_meta["remarks_char_len"] == 0).all()
 
+    # Mobile curly-apostrophe contractions preserve negation words
+    curly = preprocess_remark("It\u2019s not resolved and don\u2019t delay")
+    assert "not" in curly.split()
+    curly_meta = extract_text_meta_features(pd.Series(["It\u2019s not good"]))
+    assert curly_meta.loc[0, "lex_negation_count"] == 1
+    assert curly_meta.loc[0, "lex_neg_count"] >= 2
+
 
 def test_clean_base_dataframe_minimal_schema_and_all_nan_cols() -> None:
     minimal = pd.DataFrame(
@@ -205,6 +216,21 @@ def test_clean_base_dataframe_minimal_schema_and_all_nan_cols() -> None:
     assert cleaned.loc[0, "has_order_id"] == 0
     assert cleaned.loc[0, "has_customer_remarks"] == 0
     assert np.isnan(cleaned.loc[0, "Item_price"])
+
+    # Whitespace-only remarks/order metadata must produce 0 indicators just like NaN,
+    # and ISO-8601 dates must parse without pandas UserWarning
+    ws_iso = minimal.copy()
+    ws_iso["Customer Remarks"] = "   "
+    ws_iso["Order_id"] = "  "
+    ws_iso["Issue_reported at"] = "2023-08-27 17:48:00"
+    ws_iso["issue_responded"] = "2023-08-27 17:52:00"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error", UserWarning)
+        cleaned_ws = clean_base_dataframe(ws_iso)
+    assert len(caught) == 0
+    assert cleaned_ws.loc[0, "has_customer_remarks"] == 0
+    assert cleaned_ws.loc[0, "has_order_id"] == 0
+    assert cleaned_ws.loc[0, "response_time_minutes"] == pytest.approx(4.0)
 
 
 def test_oof_encoder_sat_cutoff_and_wrapper_decision_weights() -> None:
@@ -233,6 +259,39 @@ def test_oof_encoder_sat_cutoff_and_wrapper_decision_weights() -> None:
     preds = wrapper.predict(X_dummy[:5])
     assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
     assert set(preds).issubset({1, 2, 3, 4, 5})
+
+    # Re-fitting wrapper must clear stale pre-fit calibrator & decision_weights
+    wrapper.fit(X_dummy, y_dummy)
+    assert np.allclose(wrapper.predict_proba(X_dummy[:5]), base_lr.predict_proba(X_dummy[:5]), atol=1e-6)
+
+    # Invalid decision_weights shape raises ValueError cleanly
+    bad_wrap = ZeroIndexedEstimatorWrapper(base_lr, decision_weights=np.array([1.0, 2.0]))
+    bad_wrap.classes_ = np.array([1, 2, 3, 4, 5])
+    with pytest.raises(ValueError, match="decision_weights must have shape"):
+        bad_wrap.predict(X_dummy[:3])
+
+    # Unfitted checks raise NotFittedError cleanly
+    with pytest.raises(NotFittedError):
+        OutOfFoldBayesianEncoder(cols=["Agent_name"]).transform(train_no5.drop(columns=["CSAT Score"]))
+    with pytest.raises(NotFittedError):
+        FlipkartFeatureEngineer().transform(train_no5.drop(columns=["CSAT Score"]))
+
+    # OutOfFoldBayesianEncoder normalizes whitespace and NaN consistently
+    df_dirty_keys = pd.DataFrame({"Agent_name": ["  Agent A ", "Agent A", np.nan, ""]})
+    y_dirty = pd.Series([5, 5, 1, 1])
+    enc_k = OutOfFoldBayesianEncoder(cols=["Agent_name"], smoothing=1.0, n_splits=2)
+    enc_k.fit(df_dirty_keys, y_dirty)
+    t_k = enc_k.transform(pd.DataFrame({"Agent_name": ["Agent A", None]}))
+    assert t_k.loc[0, "Agent_name_te_mean"] > t_k.loc[1, "Agent_name_te_mean"]
+
+    # Stratified bootstrap handles valid and degenerate targets cleanly
+    ci_df = bootstrap_confidence_intervals(
+        np.array([1, 1, 5, 5, 5, 5]),
+        np.array([1, 5, 5, 5, 5, 5]),
+        y_proba=np.tile([0.4, 0.05, 0.05, 0.1, 0.4], (6, 1)),
+        n_bootstrap=10,
+    )
+    assert "dissat_roc_auc" in ci_df.index
 
 
 def test_native_treeshap_handles_sparse_lgbm_and_xgb() -> None:
@@ -282,28 +341,46 @@ def test_feature_engineer_handles_unseen_categories_and_nulls() -> None:
     assert X_te.shape == (1, X_tr.shape[1])
     assert not np.isnan(X_te.toarray()).any()
 
+    # Duplicate non-unique index + pre-existing colliding derived column must not raise InvalidIndexError
+    dup_df = pd.concat([unseen, unseen], ignore_index=False)
+    dup_df["remarks_char_len"] = 999
+    X_dup = fe.transform(dup_df)
+    assert X_dup.shape == (2, X_tr.shape[1])
+    assert np.allclose(X_dup[0].toarray(), X_dup[1].toarray())
+
 
 def test_saved_pipeline_inference_sanity() -> None:
-    model_path = MODELS_DIR / "flipkart_csat_pipeline.joblib"
-    if not model_path.exists():
-        pytest.skip("Saved model artifact not yet generated.")
+    for fname in ("flipkart_csat_pipeline.joblib", "notebook_csat_pipeline.joblib"):
+        model_path = MODELS_DIR / fname
+        if not model_path.exists():
+            pytest.skip(f"Saved model artifact not yet generated: {fname}")
 
-    predictor = CSATPredictor(model_path)
-    df = _make_sample_df().drop(columns=["CSAT Score"])
-    preds = predictor.predict_df(df)
+        predictor = CSATPredictor(model_path)
+        df = _make_sample_df().drop(columns=["CSAT Score"])
+        preds = predictor.predict_df(df)
 
-    assert len(preds) == len(df)
-    assert set(preds["predicted_csat"].unique()).issubset({1, 2, 3, 4, 5})
-    prob_sum = preds[[f"prob_csat_{i}" for i in range(1, 6)]].sum(axis=1)
-    assert np.allclose(prob_sum, 1.0, atol=1e-3)
-    # Dissatisfied ticket ("not good, pathetic delay") should have higher risk than "Very good service!!"
-    assert preds.loc[1, "dissatisfaction_risk_prob"] > preds.loc[0, "dissatisfaction_risk_prob"]
+        assert len(preds) == len(df)
+        assert set(preds["predicted_csat"].unique()).issubset({1, 2, 3, 4, 5})
+        prob_sum = preds[[f"prob_csat_{i}" for i in range(1, 6)]].sum(axis=1)
+        assert np.allclose(prob_sum, 1.0, atol=1e-3)
+        # Dissatisfied ticket ("not good, pathetic delay") should have higher risk than "Very good service!!"
+        assert preds.loc[1, "dissatisfaction_risk_prob"] > preds.loc[0, "dissatisfaction_risk_prob"]
 
-    # Single-ticket dict API sanity check
-    single_out = predictor.predict_single(df.iloc[0].to_dict())
-    assert single_out["predicted_csat"] in {1, 2, 3, 4, 5}
+        # Single-ticket dict API sanity check & whitespace vs NaN remarks parity
+        t_nan = df.iloc[2].to_dict()
+        t_ws = {**t_nan, "Customer Remarks": "   "}
+        single_out = predictor.predict_single(t_nan)
+        ws_out = predictor.predict_single(t_ws)
+        assert single_out["predicted_csat"] in {1, 2, 3, 4, 5}
+        assert 1.0 <= single_out["expected_csat"] <= 5.0
+        assert single_out["dissatisfaction_risk_prob"] == pytest.approx(ws_out["dissatisfaction_risk_prob"])
 
-    # Missing required operational column raises informative ValueError
-    bad_df = df.drop(columns=["channel_name"])
-    with pytest.raises(ValueError, match="Missing required operational feature column"):
-        predictor.predict_df(bad_df)
+        # UTF-8 BOM + padded column headers succeed cleanly
+        bom_df = df.iloc[[0]].rename(columns={"channel_name": "\ufeff channel_name "})
+        bom_pred = predictor.predict_df(bom_df)
+        assert len(bom_pred) == 1
+
+        # Missing required operational column raises informative ValueError
+        bad_df = df.drop(columns=["channel_name"])
+        with pytest.raises(ValueError, match="Missing required operational feature column"):
+            predictor.predict_df(bad_df)

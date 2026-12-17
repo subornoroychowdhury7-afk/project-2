@@ -444,10 +444,17 @@ def load_reports() -> Dict[str, pd.DataFrame]:
 
 
 @st.cache_data
-def load_eda_dataset() -> pd.DataFrame | None:
+def load_raw_dataset() -> pd.DataFrame | None:
     if not Path(DATA_PATH).exists():
         return None
-    raw = load_raw_data(DATA_PATH)
+    return load_raw_data(DATA_PATH)
+
+
+@st.cache_data
+def load_eda_dataset() -> pd.DataFrame | None:
+    raw = load_raw_dataset()
+    if raw is None:
+        return None
     clean = clean_base_dataframe(raw)
     clean["is_satisfied"] = (clean["CSAT Score"] >= 4).astype(int)
     clean["is_csat1"] = (clean["CSAT Score"] == 1).astype(int)
@@ -456,9 +463,9 @@ def load_eda_dataset() -> pd.DataFrame | None:
 
 @st.cache_data
 def get_sample_batch(sample_n: int, random_state: int = 42) -> pd.DataFrame | None:
-    if not Path(DATA_PATH).exists():
+    raw = load_raw_dataset()
+    if raw is None:
         return None
-    raw = load_raw_data(DATA_PATH)
     return raw.sample(n=min(sample_n, len(raw)), random_state=random_state).reset_index(drop=True)
 
 
@@ -777,6 +784,7 @@ with tab_predict:
 
     with col_result:
         pred_score = int(pred_res["predicted_csat"])
+        exp_csat = float(pred_res.get("expected_csat", pred_score))
         dissat_pct = float(pred_res["dissatisfaction_risk_prob"]) * 100.0
         severe_pct = float(pred_res["severe_risk_prob"]) * 100.0
         action_tier = str(pred_res["recommended_action"])
@@ -786,7 +794,7 @@ with tab_predict:
             metric_card(
                 "Predicted CSAT",
                 f"{pred_score} / 5",
-                delta="Satisfied" if pred_score >= 4 else "At Risk",
+                delta=f"{'Satisfied' if pred_score >= 4 else 'At Risk'} · E[CSAT] {exp_csat:.2f}",
                 delta_type="up" if pred_score >= 4 else "down",
             )
         with k2:
@@ -950,8 +958,10 @@ with tab_batch:
                     height=260,
                 )
             with bc2:
+                cat_tmp = combined.copy()
+                cat_tmp["category"] = cat_tmp["category"].astype("string").fillna("Missing").str.strip()
                 cat_risk = (
-                    combined.groupby("category", as_index=False)
+                    cat_tmp.groupby("category", as_index=False)
                     .agg(tickets=("dissatisfaction_risk_prob", "count"), mean_risk=("dissatisfaction_risk_prob", "mean"))
                     .sort_values("mean_risk", ascending=False)
                 )
@@ -972,6 +982,8 @@ with tab_batch:
                 )
 
             # Filterable HTML Triage Queue Table
+            combined["_ch_norm"] = combined["channel_name"].astype("string").fillna("Missing").str.strip().astype(str)
+            avail_channels = sorted(combined["_ch_norm"].unique().tolist())
             f1, f2, f3 = st.columns([1.2, 1.2, 1.0])
             with f1:
                 tier_filter = st.multiselect(
@@ -980,9 +992,10 @@ with tab_batch:
                     default=["HIGH_RISK_ESCALATE", "MEDIUM_RISK_CALLBACK"],
                 )
             with f2:
-                ch_filter = st.multiselect("Filter Channel", CHANNELS, default=CHANNELS)
+                ch_filter = st.multiselect("Filter Channel", avail_channels, default=avail_channels)
             with f3:
-                csv_bytes = combined.to_csv(index=False).encode("utf-8")
+                export_df = combined.drop(columns=["_ch_norm"], errors="ignore")
+                csv_bytes = export_df.to_csv(index=False).encode("utf-8")
                 st.download_button(
                     "Download Full Scored CSV",
                     data=csv_bytes,
@@ -992,19 +1005,21 @@ with tab_batch:
                 )
 
             view_df = combined[
-                combined["recommended_action"].isin(tier_filter) & combined["channel_name"].isin(ch_filter)
+                combined["recommended_action"].isin(tier_filter) & combined["_ch_norm"].isin(ch_filter)
             ].sort_values("dissatisfaction_risk_prob", ascending=False).head(25)
 
             rows_html = ""
-            for _, row in view_df.iterrows():
+            for r_idx, (_, row) in enumerate(view_df.iterrows(), start=1):
                 rem_raw = "" if pd.isna(row.get("Customer Remarks")) else str(row.get("Customer Remarks"))
                 rem_short = (rem_raw[:70] + "…") if len(rem_raw) > 70 else (rem_raw or "—")
+                uid_raw = row.get("Unique id")
+                uid_disp = f"row-{r_idx}" if pd.isna(uid_raw) or not str(uid_raw).strip() else str(uid_raw).strip()[:12] + "…"
                 rows_html += (
                     "<tr>"
-                    f"<td class='mono'>{html.escape(str(row.get('Unique id', ''))[:12])}…</td>"
-                    f"<td>{html.escape(str(row.get('channel_name', '')))}</td>"
-                    f"<td>{html.escape(str(row.get('category', '')))}</td>"
-                    f"<td>{html.escape(str(row.get('Sub-category', '')))}</td>"
+                    f"<td class='mono'>{html.escape(uid_disp)}</td>"
+                    f"<td>{html.escape(str(row.get('_ch_norm', 'Missing')))}</td>"
+                    f"<td>{html.escape(str(row.get('category', 'Missing')))}</td>"
+                    f"<td>{html.escape(str(row.get('Sub-category', 'Missing')))}</td>"
                     f"<td>{html.escape(rem_short)}</td>"
                     f"<td class='mono'><b>{int(row['predicted_csat'])}</b></td>"
                     f"<td class='mono'>{float(row['dissatisfaction_risk_prob'])*100:.1f}%</td>"
@@ -1061,7 +1076,8 @@ with tab_eda:
                 metric_card("Mean CSAT Score", f"{fdf['CSAT Score'].mean():.3f}", delta="Scale 1.0–5.0", delta_type="up")
             with ek3:
                 sat_p = fdf["is_satisfied"].mean() * 100
-                metric_card("Satisfaction Rate (4–5★)", f"{sat_p:.2f}%", delta="Target >= 85%", delta_type="up" if sat_p >= 82 else "warn")
+                sat_delta_type = "up" if sat_p >= 85 else ("warn" if sat_p >= 80 else "down")
+                metric_card("Satisfaction Rate (4–5★)", f"{sat_p:.2f}%", delta="Target >= 85%", delta_type=sat_delta_type)
             with ek4:
                 c1_p = fdf["is_csat1"].mean() * 100
                 metric_card("Severe 1-Star Rate", f"{c1_p:.2f}%", delta=f"{int(fdf['is_csat1'].sum()):,} tickets", delta_type="down")

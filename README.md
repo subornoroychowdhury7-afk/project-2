@@ -43,9 +43,9 @@ Production-grade exploratory data analysis, statistical hypothesis validation, n
 | LightGBM (Pre-Survey Operational-Only Ablation) | 0.6745 | 0.2505 | 0.2340 | 0.6068 | 0.2479 | 0.9889 | 0.1452 | 0.7270 | 0.3760 |
 | LightGBM (Temporal Holdout: Aug 25–31) | 0.7144 | 0.2850 | 0.2856 | 0.6581 | 0.4115 | 0.9057 | 0.1101 | 0.7858 | 0.5167 |
 
-**Champion 95% Bootstrap CIs**: Accuracy `[0.7162, 0.7299]`, QWK `[0.4053, 0.4430]`, Dissatisfaction ROC-AUC `[0.8033, 0.8200]`.
+**Champion 95% Stratified Bootstrap CIs**: Accuracy `[0.7193, 0.7266]`, QWK `[0.4077, 0.4439]`, Dissatisfaction ROC-AUC `[0.8034, 0.8198]`.
 
-> **Note**: `XGBoost (Tuned + Matrix Calibrated)` applies 3-fold out-of-fold multinomial logistic calibration on log-probabilities plus OOF-tuned ordinal prior scaling ($\alpha = 0.35$) to cut calibration `LogLoss` from `0.9273` to **`0.8242`** and `Brier` from `0.1256` to **`0.1072`** without sacrificing ROC-AUC (**`0.8117`**). `Flipkart_CSAT_ML_Capstone.ipynb` remains a self-contained Colab reference (`0.7161` Accuracy, `0.4271` QWK, `0.8091` ROC-AUC).
+> **Note**: Both `Sample_ML_Submission_Template.ipynb` and `Flipkart_CSAT_ML_Capstone.ipynb` now import `src.feature_engineering` / `src.wrappers` cleanly when inside the repo and execute with **0 errors**, persisting a portable calibrated `models/notebook_csat_pipeline.joblib` (`0.7221` Accuracy, `0.4231` QWK, `0.8116` Dissat ROC-AUC, `0.5744` PR-AUC, `0.8244` LogLoss, `0.1073` Brier).
 
 **Top 5 Native TreeSHAP Global Drivers**: `lex_polarity_score` (`0.1261`), `response_time_minutes` (`0.1128`), `Sub-category_te_sat` (`0.0671`), `Sub-category_te_mean` (`0.0656`), `Agent_name_te_mean` (`0.0580`).
 
@@ -75,18 +75,20 @@ flipkart/
 │   ├── test_pipeline.py              # Unit & integration tests (cleaning, NLP, TreeSHAP, calibration, joblib inference)
 │   └── test_streamlit_app.py         # End-to-end headless Streamlit AppTest UI & state regression suite
 ├── models/
-│   ├── flipkart_csat_pipeline.joblib # Serialized production pipeline
+│   ├── flipkart_csat_pipeline.joblib # Serialized calibrated production pipeline (src.modeling)
+│   ├── notebook_csat_pipeline.joblib # Portable calibrated pipeline exported by notebooks
 │   └── model_metadata.json           # Experiment metadata & test metrics
 ├── reports/
 │   ├── figures/                      # 10 high-resolution PNG graphs used in the presentation deck
 │   ├── model_benchmark.csv           # Full model comparison metrics
-│   ├── bootstrap_ci.csv              # 95% bootstrap CIs
+│   ├── bootstrap_ci.csv              # 95% stratified bootstrap CIs
 │   ├── slice_analysis.csv            # Slice performance across channel, tenure, category
 │   └── treeshap_top40.csv            # Top 40 global & class-specific TreeSHAP features
 ├── docs/
 │   └── Video_Presentation_Script.md  # 8-minute executive walkthrough script for presentation rubric
 ├── pyproject.toml
-└── requirements.txt
+├── requirements.txt                  # Lean runtime dependencies for Streamlit Cloud
+└── requirements-dev.txt              # Development, notebook, chart & test dependencies
 ```
 
 ---
@@ -95,9 +97,9 @@ flipkart/
 
 ```bash
 # 1. Install dependencies (inside a virtual environment)
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 
-# 2. Run automated unit & integration tests
+# 2. Run automated unit & UI integration tests
 pytest -v
 
 # 3. Retrain & benchmark all models, saving pipeline and reports

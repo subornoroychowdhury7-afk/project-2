@@ -45,8 +45,8 @@ def compute_sample_weights(y: np.ndarray, mode: str = "sqrt_balanced") -> np.nda
         - 'none': uniform weight 1.0
         - 'balanced': inverse frequency N / (K * n_c)
         - 'sqrt_balanced': smoothed inverse-sqrt frequency (N / (K * n_c))^0.5,
-          which boosts minority classes (CSAT 2 & 3) without destroying calibration
-          on the majority class (CSAT 5).
+          which boosts minority recall (CSAT 2 & 3) at the cost of upward
+          dissatisfaction probability drift (addressed via OOF matrix calibration).
     """
     y_arr = np.asarray(y, dtype=int)
     if mode == "none":
@@ -307,8 +307,9 @@ def train_and_benchmark(
         "random_state": RANDOM_STATE,
         "n_jobs": -1,
     }
+    oof_cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=RANDOM_STATE)
     oof_raw_proba = np.zeros((len(y_train), len(CSAT_CLASSES)), dtype=np.float64)
-    for fold_tr_idx, fold_val_idx in cv3.split(X_tr_mat, y_train - 1):
+    for fold_tr_idx, fold_val_idx in oof_cv.split(X_tr_mat, y_train - 1):
         xgb_fold = XGBClassifier(**xgb_cal_params)
         xgb_fold.fit(X_tr_mat[fold_tr_idx], y_train[fold_tr_idx] - 1)
         oof_raw_proba[fold_val_idx] = xgb_fold.predict_proba(X_tr_mat[fold_val_idx])
@@ -400,11 +401,19 @@ def train_and_benchmark(
     results.append(met_ops)
     print(f"Done Operational-Only Ablation: acc={met_ops['accuracy']:.4f}, macro_f1={met_ops['macro_f1']:.4f}, dissat_auc={met_ops['dissat_roc_auc']:.4f} ({elapsed:.1f}s)", flush=True)
 
-    # 6. Temporal Split Robustness Check (Aug 1-24 Train vs Aug 25-31 Test)
+    # 6. Temporal Split Robustness Check (Aug 1-24 Train vs Aug 25-31 Test, with quantile fallback)
     print("Running Temporal Holdout Robustness Check (Aug 1-24 -> Aug 25-31)...", flush=True)
-    surv_dates = pd.to_datetime(raw_df["Survey_response_Date"], format="%d-%b-%y")
+    surv_dates = pd.to_datetime(raw_df["Survey_response_Date"], format="%d-%b-%y", errors="coerce")
+    if surv_dates.isna().any() and raw_df["Survey_response_Date"].notna().any():
+        surv_dates = surv_dates.fillna(pd.to_datetime(raw_df["Survey_response_Date"], errors="coerce"))
     train_mask = surv_dates <= "2023-08-24"
     test_mask = surv_dates > "2023-08-24"
+    if int(train_mask.sum()) == 0 or int(test_mask.sum()) == 0:
+        valid_dates = surv_dates.dropna()
+        cutoff = valid_dates.quantile(0.75) if len(valid_dates) > 0 else None
+        if cutoff is not None:
+            train_mask = surv_dates <= cutoff
+            test_mask = surv_dates > cutoff
     fe_temp = FlipkartFeatureEngineer(include_text=True, max_tfidf_features=2500, tfidf_min_df=5)
     X_tr_temp = fe_temp.fit_transform(X.loc[train_mask], y[train_mask])
     X_te_temp = fe_temp.transform(X.loc[test_mask])
